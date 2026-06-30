@@ -1,0 +1,648 @@
+"""
+agent.py — Way Agent 核心
+
+架构层次：
+  gui_main.py  →  Agent  →  LLMProvider
+                         ↘  ChatManager
+
+核心循环（参考 openClaw 设计）：
+  ┌─────────────────────────────────────────────────────────┐
+  │  OuterLoop（每次用户消息触发一次）                         │
+  │    接收用户输入 → 构建 system prompt → 进入 InnerLoop     │
+  │    InnerLoop 结束后 → commit() 写历史 → 触发记忆提炼      │
+  └─────────────────────────────────────────────────────────┘
+        │
+        ▼
+  ┌─────────────────────────────────────────────────────────┐
+  │  InnerLoop（每次 LLM 调用为一个 step）                    │
+  │    step 1：LLM 生成回复（可能包含 <think> 推理块）         │
+  │    step 2：解析回复，检测是否有 Action 指令                │
+  │      - 有 Action → 执行 Action → 结果写回 context         │
+  │                  → 继续下一 step（loop）                  │
+  │      - 无 Action（纯文本）→ 作为最终回复 → 退出 InnerLoop  │
+  │    step 上限：MAX_STEPS，防止无限循环                      │
+  └─────────────────────────────────────────────────────────┘
+
+Action 格式（在 LLM 回复中内嵌）：
+  <action name="tool_name">
+  { "param": "value" }
+  </action>
+
+内置 Action：
+  - search     : 联网搜索（当 provider 不支持时降级到提示文字）
+  - memory_add : 主动往 memory.md 追加一条记忆
+  - think      : 纯推理步骤，结果不展示给用户（<think>...</think>）
+"""
+
+import os
+import re
+import sys
+import json
+import shutil
+from datetime import datetime
+from typing import Generator, Optional, List, Dict, Tuple
+
+from llm_provider import (
+    LLMProvider,
+    _is_dev_mode,
+    get_bundled_resource_path,
+    get_project_dir,
+    get_user_data_dir,
+)
+from baidu_search_tool import baidu_search
+from date_context_tool import build_date_context
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 常量
+# ══════════════════════════════════════════════════════════════════════════════
+
+MAX_INNER_STEPS = 8          # InnerLoop 最大 step 数，防止死循环
+_MEMORY_TRIGGER = 6          # 每多少轮触发一次记忆提炼
+_SUMMARY_WINDOW = 20         # 提炼时取最近多少条消息
+ACTION_ONLY_FALLBACK = "工具调用已执行，但模型没有生成最终回答。请换个问法或稍后重试。"
+
+# Action 标签正则
+_ACTION_RE = re.compile(
+    r"<action\s+name=['\"](?P<name>\w+)['\"]>\s*(?P<body>.*?)\s*</action>",
+    re.DOTALL | re.IGNORECASE,
+)
+# think 块正则（推理内容，不展示给用户）
+_THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+
+
+class AgentGenerationError(RuntimeError):
+    """Raised when the provider fails during a chat turn."""
+
+    def __init__(self, message: str, step_logs: Optional[List[str]] = None):
+        super().__init__(message)
+        self.step_logs = list(step_logs or [])
+
+
+def strip_internal_blocks(text: str) -> str:
+    """Remove internal think/action blocks before displaying or persisting text."""
+    without_actions = _ACTION_RE.sub("", text)
+    return _THINK_RE.sub("", without_actions).strip()
+
+
+class StreamDisplayFilter:
+    """
+    Incrementally removes internal <think> and <action> blocks from streamed text.
+
+    The filter keeps a small buffer around possible tag boundaries so partial tags
+    split across provider chunks are not leaked into the UI.
+    """
+
+    THINK_OPEN = "<think>"
+    THINK_CLOSE = "</think>"
+    ACTION_CLOSE = "</action>"
+
+    def __init__(self):
+        self._buffer = ""
+        self._mode = "normal"
+
+    def feed(self, text: str) -> str:
+        self._buffer += text
+        return self._drain(final=False)
+
+    def close(self) -> str:
+        return self._drain(final=True)
+
+    def _drain(self, final: bool) -> str:
+        out: List[str] = []
+        while self._buffer:
+            lower = self._buffer.lower()
+
+            if self._mode == "think":
+                idx = lower.find(self.THINK_CLOSE)
+                if idx < 0:
+                    self._trim_hidden_buffer(self.THINK_CLOSE, final)
+                    break
+                self._buffer = self._buffer[idx + len(self.THINK_CLOSE):]
+                self._mode = "normal"
+                continue
+
+            if self._mode == "action":
+                idx = lower.find(self.ACTION_CLOSE)
+                if idx < 0:
+                    self._trim_hidden_buffer(self.ACTION_CLOSE, final)
+                    break
+                self._buffer = self._buffer[idx + len(self.ACTION_CLOSE):]
+                self._mode = "normal"
+                continue
+
+            tag_start = self._buffer.find("<")
+            if tag_start < 0:
+                out.append(self._buffer)
+                self._buffer = ""
+                break
+            if tag_start > 0:
+                out.append(self._buffer[:tag_start])
+                self._buffer = self._buffer[tag_start:]
+                continue
+
+            lower = self._buffer.lower()
+            if lower.startswith(self.THINK_OPEN):
+                self._buffer = self._buffer[len(self.THINK_OPEN):]
+                self._mode = "think"
+                continue
+
+            action_open = re.match(r"<action\s+name=['\"]\w+['\"]\s*>", self._buffer, re.IGNORECASE)
+            if action_open:
+                self._buffer = self._buffer[action_open.end():]
+                self._mode = "action"
+                continue
+
+            if self._could_be_internal_tag(lower) and not final:
+                break
+
+            out.append(self._buffer[0])
+            self._buffer = self._buffer[1:]
+
+        return "".join(out)
+
+    def _trim_hidden_buffer(self, close_tag: str, final: bool) -> None:
+        if final:
+            self._buffer = ""
+            return
+        keep = len(close_tag) - 1
+        self._buffer = self._buffer[-keep:] if len(self._buffer) > keep else self._buffer
+
+    @staticmethod
+    def _could_be_internal_tag(text: str) -> bool:
+        return (
+            StreamDisplayFilter.THINK_OPEN.startswith(text)
+            or "<action".startswith(text)
+            or text.startswith("<action")
+        )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# md 文件路径管理
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _get_agent_files_dir() -> str:
+    """
+    返回 agent.md / soul.md / memory.md 的读取基目录：
+    - 开发模式：项目根目录（与 agent.py 同级）
+    - 生产模式（打包）：~/Library/Application Support/WayAgent/
+      首次启动时从 app bundle 内的 Resources/ 复制模板到用户目录
+
+    注意：memory.md 是可写的运行时文件，必须在用户可写目录；
+          agent.md / soul.md 也允许用户修改，同样放用户目录。
+    """
+    if _is_dev_mode():
+        return get_project_dir()
+
+    user_dir = get_user_data_dir()
+    os.makedirs(user_dir, exist_ok=True)
+
+    # 生产模式：确保三个文件都存在于用户目录
+    for fname in ("agent.md", "soul.md", "memory.md"):
+        dst = os.path.join(user_dir, fname)
+        if not os.path.exists(dst):
+            # PyInstaller 打包后，datas 放在 sys._MEIPASS 同级的 Resources/
+            # 实际路径是 Contents/Resources/<fname>
+            bundle_src = get_bundled_resource_path(fname)
+            if os.path.exists(bundle_src):
+                shutil.copy2(bundle_src, dst)
+
+    return user_dir
+
+
+def _read_md(filename: str) -> str:
+    """读取指定 md 文件，不存在时返回空字符串。"""
+    path = os.path.join(_get_agent_files_dir(), filename)
+    if not os.path.exists(path):
+        return ""
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read().strip()
+
+
+def _write_md(filename: str, content: str) -> None:
+    """写入指定 md 文件（只写用户目录，不影响 bundle 内的模板）。"""
+    dirpath = _get_agent_files_dir()
+    os.makedirs(dirpath, exist_ok=True)
+    with open(os.path.join(dirpath, filename), "w", encoding="utf-8") as f:
+        f.write(content)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Action 执行器
+# ══════════════════════════════════════════════════════════════════════════════
+
+class ActionResult:
+    """Action 执行结果，注入回 context 供下一 step 使用。"""
+    def __init__(self, action_name: str, output: str, is_error: bool = False):
+        self.action_name = action_name
+        self.output = output
+        self.is_error = is_error
+
+    def to_context_str(self) -> str:
+        status = "ERROR" if self.is_error else "OK"
+        return (
+            f"[Action:{self.action_name} status={status}]\n"
+            f"{self.output}\n"
+            f"[/Action:{self.action_name}]"
+        )
+
+
+class ActionExecutor:
+    """
+    内置 Action 执行器。
+    每个 action 方法签名：def _exec_<name>(self, params: dict) -> ActionResult
+    """
+
+    def __init__(self, provider: LLMProvider, search_func=baidu_search):
+        self.provider = provider
+        self.search_func = search_func
+
+    def execute(self, name: str, body: str) -> ActionResult:
+        """解析 body JSON 并调用对应 action。"""
+        try:
+            params = json.loads(body) if body.strip() else {}
+        except json.JSONDecodeError:
+            params = {"raw": body}
+
+        handler = getattr(self, f"_exec_{name}", None)
+        if handler is None:
+            return ActionResult(name, f"未知 Action: {name}", is_error=True)
+        try:
+            return handler(params)
+        except Exception as e:
+            return ActionResult(name, f"Action 执行出错: {e}", is_error=True)
+
+    # ── 内置 Actions ──────────────────────────────────────────────────────────
+
+    def _exec_search(self, params: dict) -> ActionResult:
+        """通过百度 HTTP 搜索页模拟联网搜索。"""
+        query = params.get("query", "").strip()
+        max_results = int(params.get("max_results", 5) or 5)
+        if not query:
+            return ActionResult("search", "缺少 query 参数", is_error=True)
+        return ActionResult("search", self.search_func(query, max_results=max_results))
+
+    def _exec_memory_add(self, params: dict) -> ActionResult:
+        """主动往 memory.md 追加一条记忆。"""
+        item = params.get("item", "").strip()
+        if not item:
+            return ActionResult("memory_add", "缺少 item 参数", is_error=True)
+        existing = _read_md("memory.md")
+        timestamp = datetime.now().strftime("%Y-%m-%d")
+        new_line = f"- [{timestamp}] {item}"
+        updated = existing + "\n" + new_line if existing else new_line
+        _write_md("memory.md", updated)
+        return ActionResult("memory_add", f"已记忆：{item}")
+
+    def _exec_think(self, params: dict) -> ActionResult:
+        """纯推理步骤，结果不展示给用户，但注入 context 供后续步骤参考。"""
+        thought = params.get("content", "")
+        return ActionResult("think", f"[推理]\n{thought}")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# InnerLoop：单次用户输入的多步骤处理
+# ══════════════════════════════════════════════════════════════════════════════
+
+class InnerLoop:
+    """
+    处理单次用户输入的多步推理循环。
+
+    流程：
+      step 1: 调用 LLM 生成回复
+      step 2: 解析回复
+        - 含 <action>: 执行 action，结果追加到 context，继续 step 1
+        - 纯文本（或达到 MAX_STEPS）: 作为最终回复，退出
+    """
+
+    def __init__(self, provider: LLMProvider, executor: ActionExecutor, max_steps: int = MAX_INNER_STEPS):
+        self.provider = provider
+        self.executor = executor
+        self.max_steps = max_steps
+
+    def run(
+        self,
+        messages: List[Dict[str, str]],
+        on_chunk: callable = None,
+        on_step_event: callable = None,
+    ) -> Tuple[str, List[str]]:
+        """
+        执行 InnerLoop。
+
+        参数：
+            messages      : 完整的 messages 列表（含 system + history + user）
+            on_chunk      : 流式 chunk 回调 fn(chunk: str)，供 GUI 实时展示
+            on_step_event : step 事件回调 fn(event: str)，用于状态栏提示
+
+        返回：
+            (final_reply, step_logs)
+            - final_reply: 去掉 think 块和 action 块后的最终纯文本回复
+            - step_logs  : 每步的调试日志（开发模式显示）
+        """
+        stream = self.stream(messages, on_step_event=on_step_event)
+        try:
+            while True:
+                chunk = next(stream)
+                if on_chunk:
+                    on_chunk(chunk)
+        except StopIteration as done:
+            return done.value
+
+    def stream(
+        self,
+        messages: List[Dict[str, str]],
+        on_step_event: callable = None,
+    ) -> Generator[str, None, Tuple[str, List[str]]]:
+        """
+        Streaming InnerLoop.
+
+        Yields user-visible chunks as soon as they are generated and returns
+        (final_reply, step_logs) when the loop finishes.
+        """
+        context_messages = list(messages)  # 工作副本
+        step_logs: List[str] = []
+        final_reply = ""
+
+        for step in range(1, self.max_steps + 1):
+            if on_step_event:
+                on_step_event(f"Step {step}/{self.max_steps} — 正在推理…")
+
+            # ── 调用 LLM（流式）────────────────────────────────────────────
+            raw_chunks: List[str] = []
+            display_filter = StreamDisplayFilter()
+            try:
+                for chunk in self.provider.generate(context_messages):
+                    raw_chunks.append(chunk)
+                    display_chunk = display_filter.feed(chunk)
+                    if display_chunk:
+                        yield display_chunk
+                tail = display_filter.close()
+                if tail:
+                    yield tail
+            except Exception as e:
+                step_logs.append(f"[Step {step}] LLM 错误: {e}")
+                raise AgentGenerationError(f"生成出错：{e}", step_logs) from e
+
+            raw_reply = "".join(raw_chunks)
+            step_logs.append(f"[Step {step}] raw_reply({len(raw_reply)}chars)")
+
+            # ── 解析：提取 action ────────────────────────────────────────────
+            actions = _ACTION_RE.findall(raw_reply)
+
+            if not actions:
+                # 无 action → 最终回复，去掉 think 块后返回
+                final_reply = strip_internal_blocks(raw_reply)
+                step_logs.append(f"[Step {step}] 无 Action，InnerLoop 退出")
+                break
+
+            # ── 执行所有 action，结果注入 context ────────────────────────────
+            action_context_parts: List[str] = []
+            for name, body in actions:
+                result = self.executor.execute(name, body)
+                action_context_parts.append(result.to_context_str())
+                step_logs.append(f"[Step {step}] Action:{name} → {result.output[:80]}")
+
+            # 把本步 LLM 回复（去掉 action 块）+ action 结果追加到 context
+            reply_without_actions = strip_internal_blocks(raw_reply)
+
+            # assistant 消息：本步思考摘要
+            context_messages.append({
+                "role": "assistant",
+                "content": reply_without_actions or "(action step)",
+            })
+            # user 消息：action 执行结果（模拟工具返回）
+            context_messages.append({
+                "role": "user",
+                "content": "\n\n".join(action_context_parts)
+                           + "\n\n请根据以上结果继续完成任务。",
+            })
+
+            if step == self.max_steps:
+                # 达到上限，强制用上一步回复作为最终结果
+                final_reply = reply_without_actions or ACTION_ONLY_FALLBACK
+                step_logs.append(f"[Step {step}] 达到最大步数，强制退出")
+
+        return final_reply, step_logs
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# OuterLoop：对话级别的主循环（每次用户消息调用一次）
+# ══════════════════════════════════════════════════════════════════════════════
+
+class Agent:
+    """
+    Way Agent 核心类，实现 OuterLoop + InnerLoop 双循环架构。
+
+    OuterLoop（由 GUI 驱动，每次用户消息触发）：
+      1. 构建完整 system prompt（agent.md + soul.md + memory.md）
+      2. 组装 messages（system + history + user）
+      3. 启动 InnerLoop
+      4. 收到最终回复后 commit()，可能触发记忆提炼
+
+    InnerLoop（在 Agent 内部）：
+      - 最多 MAX_INNER_STEPS 步
+      - 每步调用 LLM，解析 Action 指令并执行
+      - 无 Action 时退出，返回最终回复
+    """
+
+    def __init__(self, provider: LLMProvider, max_history: int = 20, date_context_func=build_date_context):
+        self.provider = provider
+        self.max_history = max_history
+        self.date_context_func = date_context_func
+        self._history: List[Dict[str, str]] = []
+        self._round_count: int = 0
+        self._executor = ActionExecutor(provider)
+        self._inner_loop = InnerLoop(provider, self._executor)
+        # 开发模式下保留 step_logs 供调试
+        self._last_step_logs: List[str] = []
+
+    # ── System Prompt 构建 ────────────────────────────────────────────────────
+
+    def _build_system_prompt(self) -> str:
+        parts = []
+        date_context = self.date_context_func() if self.date_context_func else ""
+        if date_context:
+            parts.append(date_context)
+
+        agent_text = _read_md("agent.md")
+        if agent_text:
+            parts.append(f"# 角色设定\n{agent_text}")
+
+        soul_text = _read_md("soul.md")
+        if soul_text:
+            parts.append(f"# 行为原则\n{soul_text}")
+
+        memory_text = _read_md("memory.md")
+        if memory_text:
+            parts.append(f"# 长期记忆\n{memory_text}")
+
+        # Action 使用说明注入 system prompt
+        parts.append(
+            "# Action 使用说明\n"
+            "当你需要执行某个操作时，在回复中嵌入如下格式的 Action 标签：\n\n"
+            "```\n"
+            "<action name=\"action_name\">\n"
+            '{ "param": "value" }\n'
+            "</action>\n"
+            "```\n\n"
+            "内置 Actions：\n"
+            "- `search`     : 百度联网搜索。参数: `{\"query\": \"搜索关键词\", \"max_results\": 5}`；"
+            "查询当天日期、天气、新闻、价格等实时信息时应优先使用。\n"
+            "- `memory_add` : 主动记忆信息。参数: `{\"item\": \"要记住的内容\"}`\n"
+            "- `think`      : 内部推理步骤（不展示给用户）。参数: `{\"content\": \"推理内容\"}`\n\n"
+            "普通回复无需使用 Action。"
+        )
+
+        if not parts:
+            parts.append("你是一个友好、智慧的个人助手，帮助用户完成各种任务。")
+
+        return "\n\n---\n\n".join(parts)
+
+    # ── 历史管理（OuterLoop 维护）────────────────────────────────────────────
+
+    def _build_messages(self, user_input: str) -> List[Dict[str, str]]:
+        messages = [{"role": "system", "content": self._build_system_prompt()}]
+        recent = self._history[-(self.max_history * 2):]
+        messages.extend(recent)
+        messages.append({"role": "user", "content": user_input})
+        return messages
+
+    def set_history(self, messages: List[Dict[str, str]]) -> None:
+        """切换对话时从 ChatManager 恢复历史。"""
+        self._history = [
+            {"role": m["role"], "content": m["content"]}
+            for m in messages
+            if m["role"] in ("user", "assistant")
+        ]
+        self._round_count = sum(1 for m in self._history if m["role"] == "assistant")
+
+    def clear_history(self) -> None:
+        """新建对话时重置。"""
+        self._history = []
+        self._round_count = 0
+        self._last_step_logs = []
+
+    # ── 主入口：OuterLoop ─────────────────────────────────────────────────────
+
+    def stream_chat(
+        self,
+        user_input: str,
+        on_step_event: callable = None,
+    ) -> Generator[str, None, None]:
+        """
+        OuterLoop 主入口，供 GUI AgentWorker 调用。
+
+        流程：
+          1. 构建 messages（system + history + user）
+          2. 启动 InnerLoop，实时 yield 可展示 chunk
+          3. InnerLoop 结束，缓存已清洗 final_reply 供 commit() 入历史
+
+        on_step_event: 可选回调 fn(str)，用于状态栏显示当前 step 信息。
+        """
+        messages = self._build_messages(user_input)
+
+        try:
+            final_reply, step_logs = yield from self._inner_loop.stream(
+                messages,
+                on_step_event=on_step_event,
+            )
+        except AgentGenerationError as e:
+            self._last_step_logs = e.step_logs
+            self._pending_final_reply = None
+            raise
+
+        self._last_step_logs = step_logs
+        self._pending_final_reply = final_reply
+
+    def commit(self, user_input: str, _raw_chunks_reply: str) -> str:
+        """
+        OuterLoop 结束后由 GUI 调用，将本轮写入历史并可能触发记忆提炼。
+        _raw_chunks_reply: GUI 侧收到的可见 chunks 拼接，用于无 pending 时兜底。
+        返回值是实际写入历史的干净 final_reply。
+        """
+        # 优先用 InnerLoop 处理后的干净回复
+        final = getattr(self, "_pending_final_reply", None)
+        if final is None:
+            final = strip_internal_blocks(_raw_chunks_reply)
+        if not final.strip() or final.strip() == "(action step)":
+            final = ACTION_ONLY_FALLBACK
+        self._pending_final_reply = None
+
+        self._history.append({"role": "user",      "content": user_input})
+        self._history.append({"role": "assistant",  "content": final})
+        self._round_count += 1
+
+        if self._round_count % _MEMORY_TRIGGER == 0:
+            self._summarize_memory()
+
+        return final
+
+    # ── 记忆提炼（OuterLoop 后台任务）────────────────────────────────────────
+
+    def _summarize_memory(self) -> None:
+        """调用 LLM 提炼近期对话中的关键信息，更新 memory.md。"""
+        if not self._history:
+            return
+        recent = self._history[-_SUMMARY_WINDOW:]
+        dialog_text = "\n".join(
+            f"{'用户' if m['role'] == 'user' else 'Way'}: {m['content']}"
+            for m in recent
+        )
+        existing = _read_md("memory.md")
+        prompt = [
+            {
+                "role": "system",
+                "content": (
+                    "你是记忆整理助手。从对话中提取值得长期记住的信息"
+                    "（用户偏好、重要事实、待办等），与已有记忆合并去重，"
+                    "输出精简的 Markdown 列表，不要输出任何解释。"
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"## 已有记忆\n{existing or '（暂无）'}\n\n"
+                    f"## 近期对话\n{dialog_text}\n\n"
+                    "请输出合并后的新记忆："
+                ),
+            },
+        ]
+        try:
+            new_memory = "".join(self.provider.generate(prompt))
+            if new_memory.strip():
+                ts = datetime.now().strftime("%Y-%m-%d %H:%M")
+                _write_md("memory.md", f"<!-- 最后更新: {ts} -->\n{new_memory.strip()}")
+        except Exception:
+            pass
+
+    # ── 工具方法 ─────────────────────────────────────────────────────────────
+
+    def get_agent_info(self) -> Dict[str, str]:
+        return {
+            "agent":  _read_md("agent.md"),
+            "soul":   _read_md("soul.md"),
+            "memory": _read_md("memory.md"),
+        }
+
+    def get_step_logs(self) -> List[str]:
+        """返回上一次 stream_chat 的 InnerLoop step 日志（开发模式调试用）。"""
+        return list(self._last_step_logs)
+
+    def get_history(self) -> List[Dict[str, str]]:
+        """Return a copy of committed user/assistant history."""
+        return list(self._history)
+
+    def update_memory(self, content: str) -> None:
+        _write_md("memory.md", content)
+
+    def reload_agent_files(self) -> None:
+        """文件每次 _build_system_prompt() 时实时读取，此方法保留为显式刷新接口。"""
+        pass
+
+    @property
+    def provider_name(self) -> str:
+        return self.provider.get_name()
+
+    @property
+    def is_dev_mode(self) -> bool:
+        return _is_dev_mode()

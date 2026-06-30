@@ -1,0 +1,37 @@
+import json
+import os
+import tempfile
+import unittest
+
+from path_setup import ensure_src_path
+
+ensure_src_path()
+
+from chat_manager import ChatManager
+
+
+class ChatManagerTest(unittest.TestCase):
+    def test_load_records_invalid_json_errors(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with open(os.path.join(tmpdir, "broken.json"), "w", encoding="utf-8") as f:
+                f.write("{broken")
+
+            manager = ChatManager(conversation_dir=tmpdir)
+
+            self.assertEqual(manager.conversations, {})
+            self.assertEqual(len(manager.load_errors), 1)
+            self.assertIn("broken", manager.load_errors[0])
+
+    def test_saves_and_loads_unicode_messages_with_utf8(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manager = ChatManager(conversation_dir=tmpdir)
+            manager.create_conversation()
+            manager.add_message("user", "你好，Way")
+
+            loaded = ChatManager(conversation_dir=tmpdir)
+
+            self.assertEqual(loaded.get_conversation_list()[0]["messages"][0]["content"], "你好，Way")
+
+
+if __name__ == "__main__":
+    unittest.main()

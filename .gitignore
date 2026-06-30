@@ -1,0 +1,30 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Build and packaging outputs
+build/
+dist/
+*.dmg
+*.app/
+*.pkg
+*.spec.log
+
+# Runtime/user data
+conversations/
+
+# Local generated icon source; WayAgent.icns is the packaged asset
+WayAgent.iconset/
+
+# Local environments and tooling
+.venv/
+venv/
+env/
+.env
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.idea/
+.vscode/
+
