@@ -327,10 +327,15 @@ class ChatWindow(QMainWindow):
             provider = ProviderFactory.create(pname, pcfg)
             max_hist = self.config["app"].get("max_history", 20)
             self.agent = Agent(provider, max_history=max_hist)
+            self._sync_agent_history()
             self.statusBar().showMessage(f"就绪 | Way Agent · {pname}")
         except Exception as e:
             self.agent = None
             self.statusBar().showMessage(f"Agent 初始化失败: {e}")
+
+    def _sync_agent_history(self):
+        if self.agent:
+            self.agent.set_history(self.chat_manager.get_messages())
 
     # ── UI 构建 ──────────────────────────────────────────────────────────────
 
@@ -440,9 +445,10 @@ class ChatWindow(QMainWindow):
 
         self.input_edit = QTextEdit()
         self.input_min_height = 92
+        self.input_max_height = 160
         self.input_edit.setMinimumHeight(self.input_min_height)
         self.input_edit.setFixedHeight(self.input_min_height)
-        self.input_edit.setMaximumHeight(160)
+        self.input_edit.setMaximumHeight(self.input_max_height)
         self.input_edit.setPlaceholderText("输入消息… (Enter 发送，Shift+Enter 换行)")
         self.input_edit.setStyleSheet(
             "QTextEdit { border:1px solid #333333; border-radius:8px; "
@@ -478,10 +484,15 @@ class ChatWindow(QMainWindow):
     # ── 输入框高度自适应 ─────────────────────────────────────────────────────
 
     def _resize_input(self):
-        doc_h = int(self.input_edit.document().size().height())
-        m = self.input_edit.contentsMargins()
-        h = max(self.input_min_height, min(doc_h + m.top() + m.bottom() + 8, 160))
-        self.input_edit.setFixedHeight(h)
+        line_count = max(1, self.input_edit.document().blockCount())
+        extra_lines = max(0, line_count - 3)
+        line_height = self.input_edit.fontMetrics().lineSpacing()
+        target = min(
+            self.input_max_height,
+            self.input_min_height + extra_lines * line_height,
+        )
+        if self.input_edit.height() != target:
+            self.input_edit.setFixedHeight(target)
 
     # ── 对话列表 ─────────────────────────────────────────────────────────────
 
@@ -506,8 +517,7 @@ class ChatWindow(QMainWindow):
         conv_id = item.data(Qt.ItemDataRole.UserRole)
         if self.chat_manager.select_conversation(conv_id):
             # 把历史消息同步给 Agent
-            if self.agent:
-                self.agent.set_history(self.chat_manager.get_messages())
+            self._sync_agent_history()
             self._load_messages()
             self.statusBar().showMessage(f"对话: {item.text()}")
 
