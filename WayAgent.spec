@@ -30,6 +30,7 @@ datas += [
     ('src/agent.md',    '.'),
     ('src/soul.md',     '.'),
     ('src/memory.md',   '.'),
+    ('src/skills',      'skills'),
 ]
 
 a = Analysis(

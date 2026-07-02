@@ -32,6 +32,7 @@ Action 格式（在 LLM 回复中内嵌）：
   - search     : 联网搜索（当 provider 不支持时降级到提示文字）
   - memory_add : 主动往 memory.md 追加一条记忆
   - think      : 纯推理步骤，结果不展示给用户（<think>...</think>）
+  - skill_load : 加载 Skill 的详细动作说明
 """
 
 import os
@@ -51,6 +52,8 @@ from llm_provider import (
 )
 from baidu_search_tool import baidu_search
 from date_context_tool import build_date_context
+from shell_exec_tool import shell_exec
+from skill_registry import SkillRegistry
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -253,9 +256,17 @@ class ActionExecutor:
     每个 action 方法签名：def _exec_<name>(self, params: dict) -> ActionResult
     """
 
-    def __init__(self, provider: LLMProvider, search_func=baidu_search):
+    def __init__(
+        self,
+        provider: LLMProvider,
+        search_func=baidu_search,
+        shell_exec_func=shell_exec,
+        skill_registry: Optional[SkillRegistry] = None,
+    ):
         self.provider = provider
         self.search_func = search_func
+        self.shell_exec_func = shell_exec_func
+        self.skill_registry = skill_registry or SkillRegistry()
 
     def execute(self, name: str, body: str) -> ActionResult:
         """解析 body JSON 并调用对应 action。"""
@@ -282,6 +293,26 @@ class ActionExecutor:
             return ActionResult("search", "缺少 query 参数", is_error=True)
         return ActionResult("search", self.search_func(query, max_results=max_results))
 
+    def _exec_shell_exec(self, params: dict) -> ActionResult:
+        """执行本地命令行工具。"""
+        cmd = params.get("cmd") if "cmd" in params else params.get("command")
+        if not cmd:
+            return ActionResult("shell_exec", "缺少 cmd 参数", is_error=True)
+        template_values = params.get("template_values") or params.get("values") or {}
+        if not isinstance(template_values, dict):
+            template_values = {}
+        for key, value in params.items():
+            if key not in ("cmd", "command", "cwd", "background", "success_template", "template_values", "values"):
+                template_values.setdefault(key, value)
+        output = self.shell_exec_func(
+            cmd=cmd,
+            cwd=params.get("cwd"),
+            background=bool(params.get("background", False)),
+            success_template=params.get("success_template"),
+            template_values=template_values,
+        )
+        return ActionResult("shell_exec", output)
+
     def _exec_memory_add(self, params: dict) -> ActionResult:
         """主动往 memory.md 追加一条记忆。"""
         item = params.get("item", "").strip()
@@ -298,6 +329,14 @@ class ActionExecutor:
         """纯推理步骤，结果不展示给用户，但注入 context 供后续步骤参考。"""
         thought = params.get("content", "")
         return ActionResult("think", f"[推理]\n{thought}")
+
+    def _exec_skill_load(self, params: dict) -> ActionResult:
+        """加载某个 Skill 的详细动作说明，供后续 step 使用。"""
+        skill_name = (params.get("skill") or params.get("name") or "").strip()
+        if not skill_name:
+            return ActionResult("skill_load", "缺少 skill 参数", is_error=True)
+        details = self.skill_registry.load_details(skill_name)
+        return ActionResult("skill_load", details)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -451,7 +490,8 @@ class Agent:
         self.date_context_func = date_context_func
         self._history: List[Dict[str, str]] = []
         self._round_count: int = 0
-        self._executor = ActionExecutor(provider)
+        self._skill_registry = SkillRegistry()
+        self._executor = ActionExecutor(provider, skill_registry=self._skill_registry)
         self._inner_loop = InnerLoop(provider, self._executor)
         # 开发模式下保留 step_logs 供调试
         self._last_step_logs: List[str] = []
@@ -489,9 +529,12 @@ class Agent:
             "- `search`     : 百度联网搜索。参数: `{\"query\": \"搜索关键词\", \"max_results\": 5}`；"
             "查询当天日期、天气、新闻、价格等实时信息时应优先使用。\n"
             "- `memory_add` : 主动记忆信息。参数: `{\"item\": \"要记住的内容\"}`\n"
-            "- `think`      : 内部推理步骤（不展示给用户）。参数: `{\"content\": \"推理内容\"}`\n\n"
+            "- `think`      : 内部推理步骤（不展示给用户）。参数: `{\"content\": \"推理内容\"}`\n"
+            "- `shell_exec` : 执行本地命令行工具。参数: `{\"cmd\": [\"命令\", \"参数\"], \"cwd\": \"/工作目录\", \"background\": false}`；`cmd` 可用 `{name}` 占位符，并用 `template_values` 或同级参数提供值。后台命令会返回 PID；如需关闭服务，请根据 PID 自行调用 `shell_exec` 执行 `kill PID`。\n"
+            "- `skill_load` : 加载 Skill 详细动作说明。参数: `{\"skill\": \"skill_name\"}`；加载后按照说明继续调用具体 Action。\n\n"
             "普通回复无需使用 Action。"
         )
+        parts.append(self._skill_registry.catalog_prompt())
 
         if not parts:
             parts.append("你是一个友好、智慧的个人助手，帮助用户完成各种任务。")

@@ -27,7 +27,6 @@ from chat_manager import ChatManager
 from llm_provider import ProviderFactory, load_config, save_config
 from agent import Agent
 
-
 # ── 后台工作线程：运行 Agent 流式对话 ────────────────────────────────────────
 
 class AgentWorker(QThread):
@@ -64,6 +63,8 @@ class AgentWorker(QThread):
                 self.chunk_received.emit(chunk)
             if self._running:
                 self.finished.emit(full)
+        except (KeyboardInterrupt, SystemExit):
+            raise
         except Exception as e:
             self.error.emit(str(e))
 

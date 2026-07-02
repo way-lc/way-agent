@@ -116,6 +116,112 @@ class AgentBehaviorTest(unittest.TestCase):
 
         self.assertIn("今天：2026-06-29（星期一）", messages[0]["content"])
 
+    def test_system_prompt_includes_concise_skill_catalog(self):
+        agent = Agent(FakeProvider([["ok"]]))
+
+        prompt = agent._build_messages("启动文件服务")[0]["content"]
+
+        self.assertIn("Skills（两段式加载）", prompt)
+        self.assertIn("file_server", prompt)
+        self.assertIn("skill_load", prompt)
+        self.assertIn("shell_exec", prompt)
+        self.assertNotIn("shell_run_cmd", prompt)
+        self.assertNotIn("shell_stop_cmd", prompt)
+        self.assertNotIn("skill_run", prompt)
+        self.assertNotIn("/Users/liuchong/workspace/bin/file_server.py", prompt)
+
+    def test_skill_load_result_is_injected_into_followup_step(self):
+        class CapturingProvider(FakeProvider):
+            def __init__(self):
+                super().__init__([
+                    ['<action name="skill_load">{"skill": "file_server"}</action>'],
+                    ["ready"],
+                ])
+                self.seen_messages = []
+
+            def generate(self, messages, **kwargs):
+                self.seen_messages.append(messages)
+                return super().generate(messages, **kwargs)
+
+        provider = CapturingProvider()
+        agent = Agent(provider)
+
+        displayed = "".join(agent.stream_chat("我要启动文件服务"))
+
+        self.assertEqual(displayed, "ready")
+        self.assertIn(
+            "/Users/liuchong/workspace/bin/file_server.py",
+            provider.seen_messages[1][-1]["content"],
+        )
+        self.assertIn("shell_exec", provider.seen_messages[1][-1]["content"])
+        self.assertNotIn("shell_run_cmd", provider.seen_messages[1][-1]["content"])
+        self.assertNotIn("skill_run", provider.seen_messages[1][-1]["content"])
+
+    def test_shell_exec_action_result_is_injected_into_followup_step(self):
+        class CapturingProvider(FakeProvider):
+            def __init__(self):
+                super().__init__([
+                    ['<action name="shell_exec">{"cmd": "echo hello"}</action>'],
+                    ["done"],
+                ])
+                self.seen_messages = []
+
+            def generate(self, messages, **kwargs):
+                self.seen_messages.append(messages)
+                return super().generate(messages, **kwargs)
+
+        provider = CapturingProvider()
+        agent = Agent(provider)
+        agent._executor.shell_exec_func = lambda **kwargs: "命令输出: hello"
+
+        displayed = "".join(agent.stream_chat("运行 echo"))
+
+        self.assertEqual(displayed, "done")
+        self.assertIn("命令输出: hello", provider.seen_messages[1][-1]["content"])
+
+    def test_shell_exec_action_uses_top_level_template_values(self):
+        agent = Agent(FakeProvider([["ok"]]))
+        seen = {}
+
+        def fake_shell_exec(**kwargs):
+            seen.update(kwargs)
+            return "started"
+
+        agent._executor.shell_exec_func = fake_shell_exec
+
+        result = agent._executor.execute(
+            "shell_exec",
+            '{"cmd": ["python3", "{serverfile}", "-d", "{directory}", "-p", "{port}"], '
+            '"serverfile": "/tmp/file_server.py", "directory": "/tmp", "port": 8123, "background": true}',
+        )
+
+        self.assertFalse(result.is_error)
+        self.assertEqual(seen["template_values"]["serverfile"], "/tmp/file_server.py")
+        self.assertEqual(seen["template_values"]["directory"], "/tmp")
+        self.assertEqual(seen["template_values"]["port"], 8123)
+
+    def test_server_shutdown_uses_shell_exec_kill_command(self):
+        class CapturingProvider(FakeProvider):
+            def __init__(self):
+                super().__init__([
+                    ['<action name="shell_exec">{"cmd": ["kill", "6789"]}</action>'],
+                    ["closed"],
+                ])
+                self.seen_messages = []
+
+            def generate(self, messages, **kwargs):
+                self.seen_messages.append(messages)
+                return super().generate(messages, **kwargs)
+
+        provider = CapturingProvider()
+        agent = Agent(provider)
+        agent._executor.shell_exec_func = lambda **kwargs: "命令执行完成: kill 6789"
+
+        displayed = "".join(agent.stream_chat("测试好了，关闭吧"))
+
+        self.assertEqual(displayed, "closed")
+        self.assertIn("kill 6789", provider.seen_messages[1][-1]["content"])
+
 
 if __name__ == "__main__":
     unittest.main()

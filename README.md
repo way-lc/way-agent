@@ -1,10 +1,12 @@
 # Way Agent
 
 Way Agent is a PyQt6 desktop chat agent with configurable LLM providers, local conversation storage, editable persona files, date context injection, and a simple Baidu-backed search action.
+Project skills are loaded from Markdown files under `src/skills/`, using a concise catalog plus on-demand detailed instructions.
 
 ## Project Layout
 
 - `src/` - runtime code, default config, and agent prompt files
+- `src/skills/` - file-defined agent skills
 - `tests/` - unit tests
 - `WayAgent.spec` - PyInstaller macOS packaging config
 - `WayAgent.icns` - macOS app icon
