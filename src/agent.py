@@ -41,8 +41,10 @@ import sys
 import json
 import shutil
 from datetime import datetime
-from typing import Generator, Optional, List, Dict, Tuple
+from typing import Any, Generator, Optional, List, Dict, Tuple, TypedDict
 
+from langgraph.config import get_stream_writer
+from langgraph.graph import END, START, StateGraph
 from llm_provider import (
     LLMProvider,
     _is_dev_mode,
@@ -343,21 +345,54 @@ class ActionExecutor:
 # InnerLoop：单次用户输入的多步骤处理
 # ══════════════════════════════════════════════════════════════════════════════
 
+class InnerLoopState(TypedDict, total=False):
+    messages: List[Dict[str, str]]
+    step: int
+    max_steps: int
+    actions: List[Dict[str, str]]
+    reply_without_actions: str
+    final_reply: str
+    step_logs: List[str]
+    is_done: bool
+
+
 class InnerLoop:
     """
-    处理单次用户输入的多步推理循环。
+    基于 LangGraph 处理单次用户输入的多步推理循环。
 
     流程：
-      step 1: 调用 LLM 生成回复
-      step 2: 解析回复
-        - 含 <action>: 执行 action，结果追加到 context，继续 step 1
-        - 纯文本（或达到 MAX_STEPS）: 作为最终回复，退出
+      llm_step: 调用 LLM 生成回复并解析 Action
+      action_step: 执行 Action 并把结果写回 context
+      条件边: 有 Action 且未达上限时继续 llm_step，否则结束
     """
 
     def __init__(self, provider: LLMProvider, executor: ActionExecutor, max_steps: int = MAX_INNER_STEPS):
         self.provider = provider
         self.executor = executor
         self.max_steps = max_steps
+        self.backend_name = "langgraph"
+        self._graph = self._build_graph()
+
+    @property
+    def graph(self):
+        return self._graph
+
+    def _build_graph(self):
+        graph = StateGraph(InnerLoopState)
+        graph.add_node("llm_step", self._llm_step_node)
+        graph.add_node("action_step", self._action_step_node)
+        graph.add_edge(START, "llm_step")
+        graph.add_conditional_edges(
+            "llm_step",
+            self._route_after_llm_step,
+            {"action": "action_step", "end": END},
+        )
+        graph.add_conditional_edges(
+            "action_step",
+            self._route_after_action_step,
+            {"llm": "llm_step", "end": END},
+        )
+        return graph.compile()
 
     def run(
         self,
@@ -393,80 +428,156 @@ class InnerLoop:
         on_step_event: callable = None,
     ) -> Generator[str, None, Tuple[str, List[str]]]:
         """
-        Streaming InnerLoop.
+        Streaming InnerLoop powered by LangGraph.
 
         Yields user-visible chunks as soon as they are generated and returns
         (final_reply, step_logs) when the loop finishes.
         """
-        context_messages = list(messages)  # 工作副本
-        step_logs: List[str] = []
+        state: InnerLoopState = {
+            "messages": list(messages),
+            "step": 0,
+            "max_steps": self.max_steps,
+            "actions": [],
+            "reply_without_actions": "",
+            "final_reply": "",
+            "step_logs": [],
+            "is_done": False,
+        }
+
+        for event in self._graph.stream(
+            state,
+            stream_mode=["custom", "updates"],
+            version="v2",
+        ):
+            if event["type"] == "custom":
+                data = event["data"]
+                kind = data.get("kind")
+                if kind == "step" and on_step_event:
+                    on_step_event(data["message"])
+                elif kind == "chunk":
+                    yield data["content"]
+                continue
+
+            if event["type"] == "updates":
+                for update in event["data"].values():
+                    if update:
+                        state.update(update)
+
+        return state.get("final_reply", ""), list(state.get("step_logs", []))
+
+    def _llm_step_node(self, state: InnerLoopState) -> Dict[str, Any]:
+        step = int(state.get("step", 0)) + 1
+        max_steps = int(state.get("max_steps", self.max_steps))
+        messages = list(state.get("messages", []))
+        step_logs = list(state.get("step_logs", []))
+
+        self._write_custom_event({
+            "kind": "step",
+            "message": f"Step {step}/{max_steps} — 正在推理…",
+        })
+
+        raw_chunks: List[str] = []
+        display_filter = StreamDisplayFilter()
+        try:
+            for chunk in self.provider.generate(messages):
+                raw_chunks.append(chunk)
+                display_chunk = display_filter.feed(chunk)
+                if display_chunk:
+                    self._write_custom_event({"kind": "chunk", "content": display_chunk})
+            tail = display_filter.close()
+            if tail:
+                self._write_custom_event({"kind": "chunk", "content": tail})
+        except Exception as e:
+            step_logs.append(f"[Step {step}] LLM 错误: {e}")
+            raise AgentGenerationError(f"生成出错：{e}", step_logs) from e
+
+        raw_reply = "".join(raw_chunks)
+        step_logs.append(f"[Step {step}] raw_reply({len(raw_reply)}chars)")
+        actions = [
+            {"name": name, "body": body}
+            for name, body in _ACTION_RE.findall(raw_reply)
+        ]
+
+        if not actions:
+            final_reply = strip_internal_blocks(raw_reply)
+            step_logs.append(f"[Step {step}] 无 Action，InnerLoop 退出")
+            return {
+                "step": step,
+                "actions": [],
+                "reply_without_actions": final_reply,
+                "final_reply": final_reply,
+                "step_logs": step_logs,
+                "is_done": True,
+            }
+
+        return {
+            "step": step,
+            "actions": actions,
+            "reply_without_actions": strip_internal_blocks(raw_reply),
+            "step_logs": step_logs,
+            "is_done": False,
+        }
+
+    def _action_step_node(self, state: InnerLoopState) -> Dict[str, Any]:
+        step = int(state.get("step", 0))
+        max_steps = int(state.get("max_steps", self.max_steps))
+        messages = list(state.get("messages", []))
+        step_logs = list(state.get("step_logs", []))
+        actions = list(state.get("actions", []))
+        reply_without_actions = state.get("reply_without_actions", "")
+
+        action_names = ", ".join(action["name"] for action in actions)
+        self._write_custom_event({
+            "kind": "step",
+            "message": f"Step {step}/{max_steps} — 正在执行 Action: {action_names}",
+        })
+
+        action_context_parts: List[str] = []
+        for action in actions:
+            name = action["name"]
+            result = self.executor.execute(name, action["body"])
+            action_context_parts.append(result.to_context_str())
+            step_logs.append(f"[Step {step}] Action:{name} → {result.output[:80]}")
+            self._write_custom_event({
+                "kind": "step",
+                "message": f"Step {step}/{max_steps} — Action {name} 执行完成",
+            })
+
+        messages.append({
+            "role": "assistant",
+            "content": reply_without_actions or "(action step)",
+        })
+        messages.append({
+            "role": "user",
+            "content": "\n\n".join(action_context_parts)
+                       + "\n\n请根据以上对话信息判断继续调用Action或者Skill完成任务，或者结束任务。",
+        })
+
+        is_done = step >= max_steps
         final_reply = ""
+        if is_done:
+            final_reply = reply_without_actions or ACTION_ONLY_FALLBACK
+            step_logs.append(f"[Step {step}] 达到最大步数，强制退出")
 
-        for step in range(1, self.max_steps + 1):
-            if on_step_event:
-                on_step_event(f"Step {step}/{self.max_steps} — 正在推理…")
+        return {
+            "messages": messages,
+            "actions": [],
+            "final_reply": final_reply,
+            "step_logs": step_logs,
+            "is_done": is_done,
+        }
 
-            # ── 调用 LLM（流式）────────────────────────────────────────────
-            raw_chunks: List[str] = []
-            display_filter = StreamDisplayFilter()
-            try:
-                for chunk in self.provider.generate(context_messages):
-                    raw_chunks.append(chunk)
-                    display_chunk = display_filter.feed(chunk)
-                    if display_chunk:
-                        yield display_chunk
-                tail = display_filter.close()
-                if tail:
-                    yield tail
-            except Exception as e:
-                step_logs.append(f"[Step {step}] LLM 错误: {e}")
-                raise AgentGenerationError(f"生成出错：{e}", step_logs) from e
+    @staticmethod
+    def _write_custom_event(data: Dict[str, str]) -> None:
+        get_stream_writer()(data)
 
-            raw_reply = "".join(raw_chunks)
-            step_logs.append(f"[Step {step}] raw_reply({len(raw_reply)}chars)")
+    @staticmethod
+    def _route_after_llm_step(state: InnerLoopState) -> str:
+        return "end" if state.get("is_done") else "action"
 
-            # ── 解析：提取 action ────────────────────────────────────────────
-            actions = _ACTION_RE.findall(raw_reply)
-
-            if not actions:
-                # 无 action → 最终回复，去掉 think 块后返回
-                final_reply = strip_internal_blocks(raw_reply)
-                step_logs.append(f"[Step {step}] 无 Action，InnerLoop 退出")
-                break
-
-            # ── 执行所有 action，结果注入 context ────────────────────────────
-            if on_step_event:
-                action_names = ", ".join(name for name, _body in actions)
-                on_step_event(f"Step {step}/{self.max_steps} — 正在执行 Action: {action_names}")
-            action_context_parts: List[str] = []
-            for name, body in actions:
-                result = self.executor.execute(name, body)
-                action_context_parts.append(result.to_context_str())
-                step_logs.append(f"[Step {step}] Action:{name} → {result.output[:80]}")
-                if on_step_event:
-                    on_step_event(f"Step {step}/{self.max_steps} — Action {name} 执行完成")
-
-            # 把本步 LLM 回复（去掉 action 块）+ action 结果追加到 context
-            reply_without_actions = strip_internal_blocks(raw_reply)
-
-            # assistant 消息：本步思考摘要
-            context_messages.append({
-                "role": "assistant",
-                "content": reply_without_actions or "(action step)",
-            })
-            # user 消息：action 执行结果（模拟工具返回）
-            context_messages.append({
-                "role": "user",
-                "content": "\n\n".join(action_context_parts)
-                           + "\n\n请根据以上对话信息判断继续调用Action或者Skill完成任务，或者结束任务。",
-            })
-
-            if step == self.max_steps:
-                # 达到上限，强制用上一步回复作为最终结果
-                final_reply = reply_without_actions or ACTION_ONLY_FALLBACK
-                step_logs.append(f"[Step {step}] 达到最大步数，强制退出")
-
-        return final_reply, step_logs
+    @staticmethod
+    def _route_after_action_step(state: InnerLoopState) -> str:
+        return "end" if state.get("is_done") else "llm"
 
 
 # ══════════════════════════════════════════════════════════════════════════════

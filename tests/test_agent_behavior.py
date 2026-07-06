@@ -26,6 +26,12 @@ class FakeProvider(LLMProvider):
 
 
 class AgentBehaviorTest(unittest.TestCase):
+    def test_inner_loop_is_backed_by_langgraph(self):
+        agent = Agent(FakeProvider([["ok"]]))
+
+        self.assertEqual(agent._inner_loop.backend_name, "langgraph")
+        self.assertTrue(hasattr(agent._inner_loop.graph, "stream"))
+
     def test_stream_chat_yields_first_chunk_before_full_response_is_consumed(self):
         agent = Agent(FakeProvider([["Hel", "lo"]]))
 
