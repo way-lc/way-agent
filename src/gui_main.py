@@ -30,14 +30,7 @@ from agent import Agent
 # ── 后台工作线程：运行 Agent 流式对话 ────────────────────────────────────────
 
 class AgentWorker(QThread):
-    """
-    在后台线程中驱动 Agent OuterLoop + InnerLoop。
-    通过信号把数据推送到 GUI 线程：
-      chunk_received : 每个流式 chunk（实时展示）
-      step_event     : InnerLoop step 状态字符串（显示在状态栏）
-      finished       : GUI 已展示的完整可见回复，供 commit 兜底使用
-      error          : 错误信息
-    """
+    """后台线程驱动 Agent 流式对话，通过信号推送到 GUI 线程。"""
 
     chunk_received = pyqtSignal(str)
     step_event     = pyqtSignal(str)
@@ -55,7 +48,7 @@ class AgentWorker(QThread):
         try:
             for chunk in self.agent.stream_chat(
                 self.user_input,
-                on_step_event=lambda s: self.step_event.emit(s),
+                on_step_event=lambda event: self.step_event.emit(event),
             ):
                 if not self._running:
                     break
@@ -77,6 +70,8 @@ class AgentWorker(QThread):
 class MessageBubble(QWidget):
     """自适应高度的消息气泡，用 QLabel(wordWrap) 展示内容。"""
 
+    WRAP_WIDTH = 200
+
     def __init__(self, role: str, content: str = "", parent=None):
         super().__init__(parent)
         self.role = role
@@ -85,7 +80,7 @@ class MessageBubble(QWidget):
         self._bubble: QWidget = None
         self._init_ui()
         if content:
-            self._label.setText(content)
+            self._label.setText(self._wrap_display_text(content))
 
     def _init_ui(self):
         if self.role == "user":
@@ -115,7 +110,7 @@ class MessageBubble(QWidget):
         b_layout.setSpacing(0)
 
         self._label = QLabel()
-        self._label.setWordWrap(True)
+        self._label.setWordWrap(False)
         self._label.setTextFormat(Qt.TextFormat.PlainText)
         self._label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self._label.setStyleSheet(
@@ -136,13 +131,23 @@ class MessageBubble(QWidget):
         self._bubble.setMaximumWidth(max_width)
         self._label.setMaximumWidth(max_width - 30)
 
+    def _wrap_display_text(self, text: str) -> str:
+        lines = []
+        for line in text.split("\n"):
+            if len(line) <= self.WRAP_WIDTH:
+                lines.append(line)
+                continue
+            for start in range(0, len(line), self.WRAP_WIDTH):
+                lines.append(line[start:start + self.WRAP_WIDTH])
+        return "\n".join(lines)
+
     def set_content(self, text: str):
         self._content = text
-        self._label.setText(text)
+        self._label.setText(self._wrap_display_text(text))
 
     def append_text(self, chunk: str):
         self._content += chunk
-        self._label.setText(self._content)
+        self._label.setText(self._wrap_display_text(self._content))
 
     def get_content(self) -> str:
         return self._content
@@ -314,6 +319,8 @@ class ChatWindow(QMainWindow):
         self.worker: AgentWorker = None
         self.assistant_bubble: MessageBubble = None
         self._last_user_input = ""
+        self._assistant_showing_step_event = False
+        self._assistant_finalized = False
 
         self._init_ui()
         self._init_agent()
@@ -445,10 +452,8 @@ class ChatWindow(QMainWindow):
 
         self.input_edit = QTextEdit()
         self.input_min_height = 92
-        self.input_max_height = 160
         self.input_edit.setMinimumHeight(self.input_min_height)
         self.input_edit.setFixedHeight(self.input_min_height)
-        self.input_edit.setMaximumHeight(self.input_max_height)
         self.input_edit.setPlaceholderText("输入消息… (Enter 发送，Shift+Enter 换行)")
         self.input_edit.setStyleSheet(
             "QTextEdit { border:1px solid #333333; border-radius:8px; "
@@ -484,15 +489,8 @@ class ChatWindow(QMainWindow):
     # ── 输入框高度自适应 ─────────────────────────────────────────────────────
 
     def _resize_input(self):
-        line_count = max(1, self.input_edit.document().blockCount())
-        extra_lines = max(0, line_count - 3)
-        line_height = self.input_edit.fontMetrics().lineSpacing()
-        target = min(
-            self.input_max_height,
-            self.input_min_height + extra_lines * line_height,
-        )
-        if self.input_edit.height() != target:
-            self.input_edit.setFixedHeight(target)
+        if self.input_edit.height() != self.input_min_height:
+            self.input_edit.setFixedHeight(self.input_min_height)
 
     # ── 对话列表 ─────────────────────────────────────────────────────────────
 
@@ -614,6 +612,8 @@ class ChatWindow(QMainWindow):
 
         self._add_bubble("user", text)
         self.assistant_bubble = self._add_bubble("assistant", "")
+        self._assistant_showing_step_event = False
+        self._assistant_finalized = False
         self._scroll_bottom_soon()
 
         self.statusBar().showMessage("Way 正在思考…")
@@ -626,16 +626,27 @@ class ChatWindow(QMainWindow):
         self.worker.start()
 
     def _on_chunk(self, chunk: str):
+        if self._assistant_finalized:
+            return
         if self.assistant_bubble:
+            if self._assistant_showing_step_event:
+                self.assistant_bubble.set_content("")
+                self._assistant_showing_step_event = False
             self.assistant_bubble.append_text(chunk)
             self._scroll_bottom_soon()
 
     def _on_step_event(self, event: str):
-        """InnerLoop 每个 step 的状态更新，显示在状态栏。"""
-        self.statusBar().showMessage(f"Way · {event}")
+        """InnerLoop 中间状态更新：状态栏和当前 assistant 气泡同步展示。"""
+        # self.statusBar().showMessage(f"Way · {event}")
+        if self.assistant_bubble and not self._assistant_finalized:
+            self.assistant_bubble.set_content(f"{event}")
+            self._assistant_showing_step_event = True
+            self._scroll_bottom_soon()
 
     def _on_finished(self, full_reply: str):
         """OuterLoop 完成：commit 当前轮，持久化历史。"""
+        self._assistant_finalized = True
+        self._assistant_showing_step_event = False
         final_reply = self.agent.commit(self._last_user_input, full_reply)
         if self.assistant_bubble:
             self.assistant_bubble.set_content(final_reply)
@@ -643,29 +654,16 @@ class ChatWindow(QMainWindow):
         self.chat_manager.add_message("user",      self._last_user_input)
         self.chat_manager.add_message("assistant", final_reply, model=self.agent.provider_name)
 
-        # 开发模式下在状态栏显示 step 数量
-        from llm_provider import _is_dev_mode
-        logs = self.agent.get_step_logs()
-        if _is_dev_mode() and logs:
-            steps_info = f" | {len(logs)} steps"
-        else:
-            steps_info = ""
-
-        self.statusBar().showMessage(
-            f"已就绪 | Way Agent · {self.agent.provider_name}{steps_info}"
-        )
+        self.statusBar().showMessage(f"已就绪 | Way Agent · {self.agent.provider_name}")
         self._load_conversations()
 
     def _on_error(self, msg: str):
+        self._assistant_finalized = True
+        self._assistant_showing_step_event = False
         if self.assistant_bubble:
             self.assistant_bubble.set_content(f"⚠️ 出错了：{msg}")
             self._scroll_bottom_soon()
         self.statusBar().showMessage(f"错误 | {self.agent.provider_name if self.agent else ''}")
-        # 开发模式下在输出 step 日志以便调试
-        from llm_provider import _is_dev_mode
-        if _is_dev_mode() and self.agent:
-            for log in self.agent.get_step_logs():
-                print(log)
 
     # ── 设置 ─────────────────────────────────────────────────────────────────
 

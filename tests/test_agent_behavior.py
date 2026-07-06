@@ -60,6 +60,23 @@ class AgentBehaviorTest(unittest.TestCase):
         self.assertEqual(final, "final answer")
         self.assertEqual(provider.calls, 2)
 
+    def test_stream_chat_emits_inner_loop_step_events(self):
+        provider = FakeProvider([
+            ['<action name="think">{"content": "internal"}</action>'],
+            ["final answer"],
+        ])
+        agent = Agent(provider)
+        events = []
+        max_steps = agent._inner_loop.max_steps
+
+        displayed = "".join(agent.stream_chat("think first", on_step_event=events.append))
+
+        self.assertEqual(displayed, "final answer")
+        self.assertIn(f"Step 1/{max_steps} — 正在推理", events[0])
+        self.assertIn(f"Step 1/{max_steps} — 正在执行 Action: think", events)
+        self.assertIn(f"Step 1/{max_steps} — Action think 执行完成", events)
+        self.assertIn(f"Step 2/{max_steps} — 正在推理", events[-1])
+
     def test_action_only_turn_does_not_commit_internal_placeholder(self):
         provider = FakeProvider([
             ['<action name="think">{"content": "internal 1"}</action>'],

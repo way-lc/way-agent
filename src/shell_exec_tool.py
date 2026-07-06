@@ -25,7 +25,7 @@ def shell_exec(
     cmd=None,
     command=None,
     cwd: Optional[str] = None,
-    background: bool = False,
+    background: bool = True,
     success_template: Optional[str] = None,
     template_values: Optional[Dict[str, object]] = None,
     starter: Optional[Callable[..., subprocess.Popen]] = None,

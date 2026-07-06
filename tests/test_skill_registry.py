@@ -72,7 +72,7 @@ usage: '{"topic": "主题"}'
 
         self.assertIn("shell_exec", details)
         self.assertIn('"cmd"', details)
-        self.assertIn('"background": true', details)
+        self.assertIn("后台启动文件服务", details)
         self.assertNotIn("shell_run_cmd", details)
         self.assertNotIn("skill_run", details)
 

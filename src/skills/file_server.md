@@ -20,6 +20,5 @@ usage: '{"directory": "/要共享的目录", "port": 8000}'
 2. 如果用户提供了目录，将目录和端口文件服务脚本，并调用 `shell_exec` 工具后台启动文件服务。
 ```
   "cmd": ["python3", "{serverfile}", "-d", "{directory}", "-p", "{port}"],
-  "background": true
 ```
 3. Action 执行成功后，把返回的访问地址和 PID 告诉用户。

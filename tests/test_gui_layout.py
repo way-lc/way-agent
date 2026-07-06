@@ -12,7 +12,7 @@ ensure_src_path()
 
 from PyQt6.QtWidgets import QApplication
 
-from gui_main import ChatWindow
+from gui_main import ChatWindow, MessageBubble
 from llm_provider import LLMProvider
 
 
@@ -36,6 +36,25 @@ class GuiLayoutTest(unittest.TestCase):
         expected = int(window.chat_area.viewport().width() * (2 / 3))
         self.assertEqual(window._bubble_max_width("assistant"), expected)
 
+    def test_message_bubbles_do_not_wrap_lines_under_two_hundred_chars(self):
+        text = "a" * 199
+
+        for role in ("user", "assistant"):
+            bubble = MessageBubble(role, text)
+
+            self.assertFalse(bubble._label.wordWrap())
+            self.assertEqual(bubble._label.text(), text)
+
+    def test_message_bubbles_wrap_lines_over_two_hundred_chars(self):
+        text = "a" * 201
+        expected = ("a" * 200) + "\n" + "a"
+
+        for role in ("user", "assistant"):
+            bubble = MessageBubble(role, text)
+
+            self.assertEqual(bubble._label.text(), expected)
+            self.assertEqual(bubble.get_content(), text)
+
     def test_input_box_keeps_three_line_minimum_height_when_text_changes(self):
         window = ChatWindow()
         window.input_edit.setPlainText("hello")
@@ -52,16 +71,37 @@ class GuiLayoutTest(unittest.TestCase):
             window._resize_input()
             self.assertEqual(window.input_edit.height(), window.input_min_height)
 
-    def test_input_box_grows_after_three_lines_and_resets_when_cleared(self):
+    def test_input_box_stays_fixed_at_three_line_height_for_long_text(self):
         window = ChatWindow()
 
-        window.input_edit.setPlainText("one\ntwo\nthree\nfour")
+        window.input_edit.setPlainText("one\ntwo\nthree\nfour\nfive\nsix")
         window._resize_input()
-        self.assertGreater(window.input_edit.height(), window.input_min_height)
+        self.assertEqual(window.input_edit.height(), window.input_min_height)
 
         window.input_edit.clear()
         window._resize_input()
         self.assertEqual(window.input_edit.height(), window.input_min_height)
+
+    def test_step_events_update_assistant_bubble_until_final_reply(self):
+        window = ChatWindow()
+        window.assistant_bubble = window._add_bubble("assistant", "")
+        window._assistant_showing_step_event = False
+        window._assistant_finalized = False
+
+        window._on_step_event("Step 1/10 — 正在推理…")
+        self.assertIn("Step 1/10", window.assistant_bubble.get_content())
+
+        window._on_step_event("Step 1/10 — 正在执行 Action: search")
+        self.assertIn("Action: search", window.assistant_bubble.get_content())
+        self.assertNotIn("正在推理", window.assistant_bubble.get_content())
+
+        window._on_chunk("最终回复")
+        self.assertEqual(window.assistant_bubble.get_content(), "最终回复")
+        self.assertFalse(window._assistant_showing_step_event)
+
+        window._assistant_finalized = True
+        window._on_step_event("Step 2/10 — 不应覆盖")
+        self.assertEqual(window.assistant_bubble.get_content(), "最终回复")
 
     def test_initial_selected_conversation_is_synced_to_agent_history(self):
         with tempfile.TemporaryDirectory() as tmpdir:

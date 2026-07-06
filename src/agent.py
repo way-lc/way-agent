@@ -60,7 +60,7 @@ from skill_registry import SkillRegistry
 # 常量
 # ══════════════════════════════════════════════════════════════════════════════
 
-MAX_INNER_STEPS = 8          # InnerLoop 最大 step 数，防止死循环
+MAX_INNER_STEPS = 10          # InnerLoop 最大 step 数，防止死循环
 _MEMORY_TRIGGER = 6          # 每多少轮触发一次记忆提炼
 _SUMMARY_WINDOW = 20         # 提炼时取最近多少条消息
 ACTION_ONLY_FALLBACK = "工具调用已执行，但模型没有生成最终回答。请换个问法或稍后重试。"
@@ -307,7 +307,7 @@ class ActionExecutor:
         output = self.shell_exec_func(
             cmd=cmd,
             cwd=params.get("cwd"),
-            background=bool(params.get("background", False)),
+            background=bool(params.get("background", True)),
             success_template=params.get("success_template"),
             template_values=template_values,
         )
@@ -435,11 +435,16 @@ class InnerLoop:
                 break
 
             # ── 执行所有 action，结果注入 context ────────────────────────────
+            if on_step_event:
+                action_names = ", ".join(name for name, _body in actions)
+                on_step_event(f"Step {step}/{self.max_steps} — 正在执行 Action: {action_names}")
             action_context_parts: List[str] = []
             for name, body in actions:
                 result = self.executor.execute(name, body)
                 action_context_parts.append(result.to_context_str())
                 step_logs.append(f"[Step {step}] Action:{name} → {result.output[:80]}")
+                if on_step_event:
+                    on_step_event(f"Step {step}/{self.max_steps} — Action {name} 执行完成")
 
             # 把本步 LLM 回复（去掉 action 块）+ action 结果追加到 context
             reply_without_actions = strip_internal_blocks(raw_reply)
@@ -453,7 +458,7 @@ class InnerLoop:
             context_messages.append({
                 "role": "user",
                 "content": "\n\n".join(action_context_parts)
-                           + "\n\n请根据以上结果继续完成任务。",
+                           + "\n\n请根据以上对话信息判断继续调用Action或者Skill完成任务，或者结束任务。",
             })
 
             if step == self.max_steps:
@@ -530,7 +535,7 @@ class Agent:
             "查询当天日期、天气、新闻、价格等实时信息时应优先使用。\n"
             "- `memory_add` : 主动记忆信息。参数: `{\"item\": \"要记住的内容\"}`\n"
             "- `think`      : 内部推理步骤（不展示给用户）。参数: `{\"content\": \"推理内容\"}`\n"
-            "- `shell_exec` : 执行本地命令行工具。参数: `{\"cmd\": [\"命令\", \"参数\"], \"cwd\": \"/工作目录\", \"background\": false}`；`cmd` 可用 `{name}` 占位符，并用 `template_values` 或同级参数提供值。后台命令会返回 PID；如需关闭服务，请根据 PID 自行调用 `shell_exec` 执行 `kill PID`。\n"
+            "- `shell_exec` : 执行本地命令（默认后台运行）。参数: `{\"cmd\": [\"命令\", \"参数\"], \"cwd\": \"/目录\", \"background\": true}`；返回 PID 和 执行输出信息。\n"
             "- `skill_load` : 加载 Skill 详细动作说明。参数: `{\"skill\": \"skill_name\"}`；加载后按照说明继续调用具体 Action。\n\n"
             "普通回复无需使用 Action。"
         )

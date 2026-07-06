@@ -51,10 +51,21 @@ class ShellExecToolTest(unittest.TestCase):
         self.assertEqual(kwargs["cwd"], os.path.abspath("/tmp"))
         self.assertEqual(output, "started 6789 at /tmp")
 
-    def test_runs_foreground_command_and_returns_stdout(self):
-        starter = FakeStarter(FakeForegroundProcess())
+    def test_runs_background_command_by_default(self):
+        starter = FakeStarter(FakeBackgroundProcess())
 
         output = shell_exec(cmd="echo hello", starter=starter)
+
+        cmd, kwargs = starter.calls[0]
+        self.assertEqual(cmd, ["echo", "hello"])
+        self.assertIn("命令已后台启动", output)
+        self.assertIn("PID=6789", output)
+        self.assertTrue(kwargs["start_new_session"])
+
+    def test_runs_foreground_command_and_returns_stdout_when_requested(self):
+        starter = FakeStarter(FakeForegroundProcess())
+
+        output = shell_exec(cmd="echo hello", background=False, starter=starter)
 
         cmd, kwargs = starter.calls[0]
         self.assertEqual(cmd, ["echo", "hello"])
@@ -75,10 +86,10 @@ class ShellExecToolTest(unittest.TestCase):
         self.assertIn("http://localhost:8123", output)
         self.assertIn("局域网访问", output)
 
-    def test_can_run_kill_as_regular_foreground_command(self):
+    def test_can_run_kill_as_regular_foreground_command_when_requested(self):
         starter = FakeStarter(FakeForegroundProcess())
 
-        output = shell_exec(cmd=["kill", "6789"], starter=starter)
+        output = shell_exec(cmd=["kill", "6789"], background=False, starter=starter)
 
         cmd, kwargs = starter.calls[0]
         self.assertEqual(cmd, ["kill", "6789"])
