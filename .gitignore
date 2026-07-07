@@ -14,8 +14,8 @@ dist/
 # Runtime/user data
 conversations/*
 logs/*
-config.yaml
-memory.md
+src/config.yaml
+src/memory.md
 
 # Local generated icon source; WayAgent.icns is the packaged asset
 WayAgent.iconset/
