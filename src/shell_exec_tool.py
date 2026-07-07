@@ -24,6 +24,7 @@ def _get_local_ip() -> str:
 def shell_exec(
     cmd=None,
     command=None,
+    raw=None,
     cwd: Optional[str] = None,
     background: bool = True,
     success_template: Optional[str] = None,
@@ -33,24 +34,27 @@ def shell_exec(
     """Run a local command and return a concise text result."""
     values: Dict[str, object] = dict(template_values or {})
     cmd_template = cmd if cmd is not None else command
+    if cmd_template is None:
+        cmd_template = raw
     if not cmd_template:
         raise ValueError("缺少 cmd 参数。")
 
     cwd_value = _format_text(cwd or os.getcwd(), values)
     cwd_value = os.path.abspath(os.path.expanduser(cwd_value))
-    cmd_parts = _format_cmd(cmd_template, values)
+    cmd_parts, use_shell = _format_cmd(cmd_template, values)
     popen = starter or subprocess.Popen
 
     if background:
         process = popen(
             cmd_parts,
             cwd=cwd_value,
+            shell=use_shell,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
-        cmd_text = " ".join(shlex.quote(part) for part in cmd_parts)
+        cmd_text = cmd_parts if isinstance(cmd_parts, str) else " ".join(shlex.quote(part) for part in cmd_parts)
         values.update({
             "pid": process.pid,
             "cwd": cwd_value,
@@ -63,6 +67,7 @@ def shell_exec(
     process = popen(
         cmd_parts,
         cwd=cwd_value,
+        shell=use_shell,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -93,7 +98,7 @@ def shell_exec(
     )
 
 
-def _default_background_template(cmd_parts: List[str]) -> str:
+def _default_background_template(cmd_parts) -> str:
     lines = [
         "命令已后台启动。",
         "- PID={pid}",
@@ -111,6 +116,11 @@ def _default_background_template(cmd_parts: List[str]) -> str:
 
 
 def _extract_option(cmd_parts: List[str], option: str) -> Optional[str]:
+    if isinstance(cmd_parts, str):
+        try:
+            cmd_parts = shlex.split(cmd_parts)
+        except ValueError:
+            return None
     try:
         idx = cmd_parts.index(option)
     except ValueError:
@@ -121,14 +131,38 @@ def _extract_option(cmd_parts: List[str], option: str) -> Optional[str]:
     return cmd_parts[next_idx]
 
 
-def _format_cmd(cmd_template: object, values: Dict[str, object]) -> List[str]:
+def _format_cmd(cmd_template: object, values: Dict[str, object]):
     if isinstance(cmd_template, str):
-        parts = shlex.split(cmd_template)
+        command = _format_text(_strip_markdown_command(cmd_template), values)
+        if _needs_shell(command):
+            return command, True
+        parts = [_normalize_path_arg(part) for part in shlex.split(_strip_markdown_command(cmd_template))]
     elif isinstance(cmd_template, list):
         parts = cmd_template
     else:
         raise ValueError("cmd 必须是字符串或列表。")
-    return [_format_text(str(part), values) for part in parts]
+    return [_normalize_path_arg(_format_text(str(part), values)) for part in parts], False
+
+
+def _needs_shell(command: str) -> bool:
+    return any(token in command for token in ("&&", "||", "|", ";", ">", "<", "&"))
+
+
+def _normalize_path_arg(value: str) -> str:
+    if value.startswith("/User/"):
+        candidate = "/Users/" + value[len("/User/"):]
+        if os.path.exists(candidate):
+            return candidate
+    return value
+
+
+def _strip_markdown_command(command: str) -> str:
+    text = command.strip()
+    if text.startswith("```") and text.endswith("```"):
+        lines = text.splitlines()
+        if len(lines) >= 2:
+            return "\n".join(lines[1:-1]).strip()
+    return text
 
 
 def _format_text(template: str, values: Dict[str, object]) -> str:

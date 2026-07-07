@@ -13,6 +13,7 @@ dist/
 
 # Runtime/user data
 conversations/
+logs/*
 
 # Local generated icon source; WayAgent.icns is the packaged asset
 WayAgent.iconset/
@@ -27,4 +28,3 @@ env/
 .ruff_cache/
 .idea/
 .vscode/
-

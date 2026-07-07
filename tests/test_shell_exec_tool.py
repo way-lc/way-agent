@@ -62,6 +62,31 @@ class ShellExecToolTest(unittest.TestCase):
         self.assertIn("PID=6789", output)
         self.assertTrue(kwargs["start_new_session"])
 
+    def test_runs_raw_markdown_command_block_with_template_values(self):
+        starter = FakeStarter(FakeBackgroundProcess())
+
+        output = shell_exec(
+            raw="""
+```shell
+python3 {serverfile} -d {directory} -p {port}
+```
+""",
+            template_values={
+                "serverfile": "/tmp/file_server.py",
+                "directory": "/tmp/shared files",
+                "port": 8123,
+            },
+            starter=starter,
+        )
+
+        cmd, kwargs = starter.calls[0]
+        self.assertEqual(
+            cmd,
+            ["python3", "/tmp/file_server.py", "-d", "/tmp/shared files", "-p", "8123"],
+        )
+        self.assertTrue(kwargs["start_new_session"])
+        self.assertIn("http://localhost:8123", output)
+
     def test_runs_foreground_command_and_returns_stdout_when_requested(self):
         starter = FakeStarter(FakeForegroundProcess())
 
@@ -72,6 +97,31 @@ class ShellExecToolTest(unittest.TestCase):
         self.assertIn("stdout", output)
         self.assertIn("hello", output)
         self.assertFalse(kwargs["start_new_session"])
+
+    def test_runs_compound_string_command_with_shell(self):
+        starter = FakeStarter(FakeForegroundProcess())
+
+        output = shell_exec(
+            cmd="cd /Users/liuchong && echo hello | cat",
+            background=False,
+            starter=starter,
+        )
+
+        cmd, kwargs = starter.calls[0]
+        self.assertEqual(cmd, "cd /Users/liuchong && echo hello | cat")
+        self.assertTrue(kwargs["shell"])
+        self.assertIn("hello", output)
+
+    def test_normalizes_common_macos_user_path_typo(self):
+        starter = FakeStarter(FakeBackgroundProcess())
+
+        shell_exec(
+            cmd="python3 /tmp/file_server.py -d /User/liuchong -p 8123",
+            starter=starter,
+        )
+
+        cmd, _kwargs = starter.calls[0]
+        self.assertEqual(cmd, ["python3", "/tmp/file_server.py", "-d", "/Users/liuchong", "-p", "8123"])
 
     def test_background_command_default_output_includes_access_hints(self):
         starter = FakeStarter(FakeBackgroundProcess())

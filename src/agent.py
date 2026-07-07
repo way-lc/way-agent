@@ -63,7 +63,7 @@ from skill_registry import SkillRegistry
 # ══════════════════════════════════════════════════════════════════════════════
 
 MAX_INNER_STEPS = 10          # InnerLoop 最大 step 数，防止死循环
-_MEMORY_TRIGGER = 6          # 每多少轮触发一次记忆提炼
+_MEMORY_TRIGGER = 5          # 每多少轮触发一次记忆提炼
 _SUMMARY_WINDOW = 20         # 提炼时取最近多少条消息
 ACTION_ONLY_FALLBACK = "工具调用已执行，但模型没有生成最终回答。请换个问法或稍后重试。"
 
@@ -72,6 +72,7 @@ _ACTION_RE = re.compile(
     r"<action\s+name=['\"](?P<name>\w+)['\"]>\s*(?P<body>.*?)\s*</action>",
     re.DOTALL | re.IGNORECASE,
 )
+_TOOL_CODE_RE = re.compile(r"<tool_code>\s*(?P<body>.*?)\s*</tool_code>", re.DOTALL | re.IGNORECASE)
 # think 块正则（推理内容，不展示给用户）
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
@@ -87,7 +88,38 @@ class AgentGenerationError(RuntimeError):
 def strip_internal_blocks(text: str) -> str:
     """Remove internal think/action blocks before displaying or persisting text."""
     without_actions = _ACTION_RE.sub("", text)
-    return _THINK_RE.sub("", without_actions).strip()
+    without_tool_code = _TOOL_CODE_RE.sub("", without_actions)
+    return _THINK_RE.sub("", without_tool_code).strip()
+
+
+def extract_actions(text: str) -> List[Dict[str, str]]:
+    """Extract project Action tags and compatible tool_code calls."""
+    actions = [
+        {"name": name, "body": body}
+        for name, body in _ACTION_RE.findall(text)
+    ]
+    for tool_code in _TOOL_CODE_RE.findall(text):
+        try:
+            calls = json.loads(tool_code)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(calls, dict):
+            calls = [calls]
+        if not isinstance(calls, list):
+            continue
+        for call in calls:
+            if not isinstance(call, dict):
+                continue
+            name = call.get("name")
+            arguments = call.get("arguments", {})
+            if not name:
+                continue
+            if isinstance(arguments, str):
+                body = arguments
+            else:
+                body = json.dumps(arguments, ensure_ascii=False)
+            actions.append({"name": str(name), "body": body})
+    return actions
 
 
 class StreamDisplayFilter:
@@ -101,6 +133,8 @@ class StreamDisplayFilter:
     THINK_OPEN = "<think>"
     THINK_CLOSE = "</think>"
     ACTION_CLOSE = "</action>"
+    TOOL_CODE_OPEN = "<tool_code>"
+    TOOL_CODE_CLOSE = "</tool_code>"
 
     def __init__(self):
         self._buffer = ""
@@ -136,6 +170,15 @@ class StreamDisplayFilter:
                 self._mode = "normal"
                 continue
 
+            if self._mode == "tool_code":
+                idx = lower.find(self.TOOL_CODE_CLOSE)
+                if idx < 0:
+                    self._trim_hidden_buffer(self.TOOL_CODE_CLOSE, final)
+                    break
+                self._buffer = self._buffer[idx + len(self.TOOL_CODE_CLOSE):]
+                self._mode = "normal"
+                continue
+
             tag_start = self._buffer.find("<")
             if tag_start < 0:
                 out.append(self._buffer)
@@ -150,6 +193,11 @@ class StreamDisplayFilter:
             if lower.startswith(self.THINK_OPEN):
                 self._buffer = self._buffer[len(self.THINK_OPEN):]
                 self._mode = "think"
+                continue
+
+            if lower.startswith(self.TOOL_CODE_OPEN):
+                self._buffer = self._buffer[len(self.TOOL_CODE_OPEN):]
+                self._mode = "tool_code"
                 continue
 
             action_open = re.match(r"<action\s+name=['\"]\w+['\"]\s*>", self._buffer, re.IGNORECASE)
@@ -179,6 +227,8 @@ class StreamDisplayFilter:
             StreamDisplayFilter.THINK_OPEN.startswith(text)
             or "<action".startswith(text)
             or text.startswith("<action")
+            or StreamDisplayFilter.TOOL_CODE_OPEN.startswith(text)
+            or text.startswith("<tool_code")
         )
 
 
@@ -213,6 +263,13 @@ def _get_agent_files_dir() -> str:
                 shutil.copy2(bundle_src, dst)
 
     return user_dir
+
+
+def _get_logs_dir() -> str:
+    """Return the writable logs directory for Action failures."""
+    if _is_dev_mode():
+        return os.path.join(os.path.dirname(get_project_dir()), "logs")
+    return os.path.join(get_user_data_dir(), "logs")
 
 
 def _read_md(filename: str) -> str:
@@ -258,17 +315,69 @@ class ActionExecutor:
     每个 action 方法签名：def _exec_<name>(self, params: dict) -> ActionResult
     """
 
+    ACTION_SPECS = (
+        {
+            "name": "search",
+            "description": "百度联网搜索。查询当天日期、天气、新闻、价格等实时信息时应优先使用。",
+            "params": '{"query": "搜索关键词", "max_results": 5}',
+        },
+        {
+            "name": "memory_add",
+            "description": "主动记忆信息。",
+            "params": '{"item": "要记住的内容"}',
+        },
+        {
+            "name": "think",
+            "description": "内部推理步骤，不展示给用户。",
+            "params": '{"content": "推理内容"}',
+        },
+        {
+            "name": "shell_exec",
+            "description": "执行本地命令，默认后台运行。支持 JSON 参数或纯命令行文本；返回 PID 和执行输出信息。",
+            "params": '{"cmd": "命令行文本", "cwd": "/目录", "background": true} 或直接写命令行文本',
+        },
+        {
+            "name": "skill_load",
+            "description": "加载 Skill 详细动作说明。加载后按照说明继续调用具体 Action。",
+            "params": '{"skill": "skill_name"}',
+        },
+    )
+
     def __init__(
         self,
         provider: LLMProvider,
         search_func=baidu_search,
         shell_exec_func=shell_exec,
         skill_registry: Optional[SkillRegistry] = None,
+        logs_dir: Optional[str] = None,
     ):
         self.provider = provider
         self.search_func = search_func
         self.shell_exec_func = shell_exec_func
         self.skill_registry = skill_registry or SkillRegistry()
+        self.logs_dir = logs_dir or _get_logs_dir()
+
+    def catalog_prompt(self) -> str:
+        """Return the dynamic Action catalog injected into the system prompt."""
+        lines = [
+            "# Action 使用说明",
+            "当你需要执行某个操作时，在回复中嵌入如下格式的 Action 标签：",
+            "",
+            "```",
+            "<action name=\"action_name\">",
+            '{ "param": "value" }',
+            "</action>",
+            "```",
+            "",
+            "# Actions（动态加载）",
+        ]
+        for spec in self.ACTION_SPECS:
+            lines.append(
+                f"- `{spec['name']}`: {spec['description']} 参数: `{spec['params']}`"
+            )
+        lines.append("")
+        lines.append("普通回复无需使用 Action。")
+        return "\n".join(lines)
 
     def execute(self, name: str, body: str) -> ActionResult:
         """解析 body JSON 并调用对应 action。"""
@@ -279,11 +388,33 @@ class ActionExecutor:
 
         handler = getattr(self, f"_exec_{name}", None)
         if handler is None:
-            return ActionResult(name, f"未知 Action: {name}", is_error=True)
+            result = ActionResult(name, f"未知 Action: {name}", is_error=True)
+            self._log_action_result(name, body, result)
+            return result
         try:
-            return handler(params)
+            result = handler(params)
+            self._log_action_result(name, body, result)
+            return result
         except Exception as e:
-            return ActionResult(name, f"Action 执行出错: {e}", is_error=True)
+            output = f"Action 执行出错: {e}"
+            result = ActionResult(name, output, is_error=True)
+            self._log_action_result(name, body, result)
+            return result
+
+    def _log_action_result(self, name: str, body: str, result: ActionResult) -> None:
+        try:
+            os.makedirs(self.logs_dir, exist_ok=True)
+            path = os.path.join(self.logs_dir, "agent.log")
+            timestamp = datetime.now().isoformat(timespec="seconds")
+            status = "FAILURE" if result.is_error else "SUCCESS"
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(
+                    f"[{timestamp}] Action executed: {name} status={status}\n"
+                    f"body: {body}\n"
+                    f"result:\n{result.to_context_str()}\n\n"
+                )
+        except Exception:
+            pass
 
     # ── 内置 Actions ──────────────────────────────────────────────────────────
 
@@ -298,17 +429,20 @@ class ActionExecutor:
     def _exec_shell_exec(self, params: dict) -> ActionResult:
         """执行本地命令行工具。"""
         cmd = params.get("cmd") if "cmd" in params else params.get("command")
+        if cmd is None:
+            cmd = params.get("raw")
         if not cmd:
             return ActionResult("shell_exec", "缺少 cmd 参数", is_error=True)
         template_values = params.get("template_values") or params.get("values") or {}
         if not isinstance(template_values, dict):
             template_values = {}
         for key, value in params.items():
-            if key not in ("cmd", "command", "cwd", "background", "success_template", "template_values", "values"):
+            if key not in ("cmd", "command", "raw", "cwd", "background", "success_template", "template_values", "values"):
                 template_values.setdefault(key, value)
         output = self.shell_exec_func(
             cmd=cmd,
             cwd=params.get("cwd"),
+            raw=params.get("raw"),
             background=bool(params.get("background", True)),
             success_template=params.get("success_template"),
             template_values=template_values,
@@ -493,10 +627,7 @@ class InnerLoop:
 
         raw_reply = "".join(raw_chunks)
         step_logs.append(f"[Step {step}] raw_reply({len(raw_reply)}chars)")
-        actions = [
-            {"name": name, "body": body}
-            for name, body in _ACTION_RE.findall(raw_reply)
-        ]
+        actions = extract_actions(raw_reply)
 
         if not actions:
             final_reply = strip_internal_blocks(raw_reply)
@@ -632,24 +763,7 @@ class Agent:
         if memory_text:
             parts.append(f"# 长期记忆\n{memory_text}")
 
-        # Action 使用说明注入 system prompt
-        parts.append(
-            "# Action 使用说明\n"
-            "当你需要执行某个操作时，在回复中嵌入如下格式的 Action 标签：\n\n"
-            "```\n"
-            "<action name=\"action_name\">\n"
-            '{ "param": "value" }\n'
-            "</action>\n"
-            "```\n\n"
-            "内置 Actions：\n"
-            "- `search`     : 百度联网搜索。参数: `{\"query\": \"搜索关键词\", \"max_results\": 5}`；"
-            "查询当天日期、天气、新闻、价格等实时信息时应优先使用。\n"
-            "- `memory_add` : 主动记忆信息。参数: `{\"item\": \"要记住的内容\"}`\n"
-            "- `think`      : 内部推理步骤（不展示给用户）。参数: `{\"content\": \"推理内容\"}`\n"
-            "- `shell_exec` : 执行本地命令（默认后台运行）。参数: `{\"cmd\": [\"命令\", \"参数\"], \"cwd\": \"/目录\", \"background\": true}`；返回 PID 和 执行输出信息。\n"
-            "- `skill_load` : 加载 Skill 详细动作说明。参数: `{\"skill\": \"skill_name\"}`；加载后按照说明继续调用具体 Action。\n\n"
-            "普通回复无需使用 Action。"
-        )
+        parts.append(self._executor.catalog_prompt())
         parts.append(self._skill_registry.catalog_prompt())
 
         if not parts:

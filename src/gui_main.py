@@ -11,6 +11,8 @@ gui_main.py — Way Agent 图形界面
 
 import sys
 import os
+import unicodedata
+from typing import List, Optional
 
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -130,16 +132,47 @@ class MessageBubble(QWidget):
         max_width = max(320, min(width, 980))
         self._bubble.setMaximumWidth(max_width)
         self._label.setMaximumWidth(max_width - 30)
+        self._label.setText(self._wrap_display_text(self._content))
 
     def _wrap_display_text(self, text: str) -> str:
         lines = []
         for line in text.split("\n"):
-            if len(line) <= self.WRAP_WIDTH:
-                lines.append(line)
-                continue
-            for start in range(0, len(line), self.WRAP_WIDTH):
-                lines.append(line[start:start + self.WRAP_WIDTH])
+            lines.extend(self._wrap_display_line(line))
         return "\n".join(lines)
+
+    def _wrap_display_line(self, line: str) -> List[str]:
+        if not line:
+            return [""]
+
+        max_pixel_width = self._active_label_width() if self._contains_wide_chars(line) else None
+        chunks = []
+        current = ""
+        for char in line:
+            should_wrap_by_chars = len(current) >= self.WRAP_WIDTH
+            should_wrap_by_width = (
+                max_pixel_width is not None
+                and current
+                and self._label.fontMetrics().horizontalAdvance(current + char) > max_pixel_width
+            )
+            if should_wrap_by_chars or should_wrap_by_width:
+                chunks.append(current)
+                current = char
+            else:
+                current += char
+
+        if current:
+            chunks.append(current)
+        return chunks
+
+    def _active_label_width(self) -> Optional[int]:
+        width = self._label.maximumWidth()
+        if width <= 0 or width >= 1000000:
+            return None
+        return width
+
+    @staticmethod
+    def _contains_wide_chars(text: str) -> bool:
+        return any(unicodedata.east_asian_width(char) in ("W", "F") for char in text)
 
     def set_content(self, text: str):
         self._content = text

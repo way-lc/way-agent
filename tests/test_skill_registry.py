@@ -71,7 +71,7 @@ usage: '{"topic": "主题"}'
         details = registry.load_details("file_server")
 
         self.assertIn("shell_exec", details)
-        self.assertIn('"cmd"', details)
+        self.assertIn("python3 {serverfile} -d {directory} -p {port}", details)
         self.assertIn("后台启动文件服务", details)
         self.assertNotIn("shell_run_cmd", details)
         self.assertNotIn("skill_run", details)

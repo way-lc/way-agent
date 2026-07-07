@@ -55,6 +55,19 @@ class GuiLayoutTest(unittest.TestCase):
             self.assertEqual(bubble._label.text(), expected)
             self.assertEqual(bubble.get_content(), text)
 
+    def test_chinese_message_bubbles_wrap_to_visible_bubble_width(self):
+        text = (
+            "这次搜索结果里没有找到马云的近期杭州动态。\n\n"
+            "近一年来马云在公开场合露面极少，搜索引擎对这波没有收录到他相关的杭州行踪。"
+            "如果你有观察到某些线索，告诉我更具体的活动或时间，我可以帮你再仔细挖一挖。"
+        )
+        bubble = MessageBubble("assistant", text)
+
+        bubble.set_max_width(360)
+
+        self.assertGreater(bubble._label.text().count("\n"), text.count("\n"))
+        self.assertEqual(bubble.get_content(), text)
+
     def test_input_box_keeps_three_line_minimum_height_when_text_changes(self):
         window = ChatWindow()
         window.input_edit.setPlainText("hello")

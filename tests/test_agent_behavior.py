@@ -1,10 +1,12 @@
+import os
+import tempfile
 import unittest
 
 from path_setup import ensure_src_path
 
 ensure_src_path()
 
-from agent import Agent, AgentGenerationError
+from agent import ActionExecutor, Agent, AgentGenerationError
 from llm_provider import LLMProvider
 
 
@@ -153,6 +155,16 @@ class AgentBehaviorTest(unittest.TestCase):
         self.assertNotIn("skill_run", prompt)
         self.assertNotIn("/Users/liuchong/workspace/bin/file_server.py", prompt)
 
+    def test_system_prompt_includes_dynamic_action_catalog(self):
+        agent = Agent(FakeProvider([["ok"]]))
+
+        prompt = agent._build_messages("启动文件服务")[0]["content"]
+
+        self.assertIn("Actions（动态加载）", prompt)
+        self.assertIn("shell_exec", prompt)
+        self.assertIn("支持 JSON 参数或纯命令行文本", prompt)
+        self.assertEqual(prompt.count("# Action 使用说明"), 1)
+
     def test_skill_load_result_is_injected_into_followup_step(self):
         class CapturingProvider(FakeProvider):
             def __init__(self):
@@ -202,6 +214,65 @@ class AgentBehaviorTest(unittest.TestCase):
         self.assertEqual(displayed, "done")
         self.assertIn("命令输出: hello", provider.seen_messages[1][-1]["content"])
 
+    def test_tool_code_shell_exec_format_is_executed_as_action(self):
+        class CapturingProvider(FakeProvider):
+            def __init__(self):
+                super().__init__([
+                    ['<tool_code>[{"name": "shell_exec", "arguments": {"cmd": "echo hello", "background": false}}]</tool_code>'],
+                    ["done"],
+                ])
+                self.seen_messages = []
+
+            def generate(self, messages, **kwargs):
+                self.seen_messages.append(messages)
+                return super().generate(messages, **kwargs)
+
+        provider = CapturingProvider()
+        agent = Agent(provider)
+        seen = {}
+
+        def fake_shell_exec(**kwargs):
+            seen.update(kwargs)
+            return "命令输出: hello"
+
+        agent._executor.shell_exec_func = fake_shell_exec
+
+        displayed = "".join(agent.stream_chat("执行 echo"))
+
+        self.assertEqual(displayed, "done")
+        self.assertEqual(seen["cmd"], "echo hello")
+        self.assertFalse(seen["background"])
+        self.assertIn("命令输出: hello", provider.seen_messages[1][-1]["content"])
+
+    def test_shell_exec_action_accepts_plain_command_body(self):
+        class CapturingProvider(FakeProvider):
+            def __init__(self):
+                super().__init__([
+                    ['<action name="shell_exec">python3 {serverfile} -d {directory} -p {port}</action>'],
+                    ["done"],
+                ])
+                self.seen_messages = []
+
+            def generate(self, messages, **kwargs):
+                self.seen_messages.append(messages)
+                return super().generate(messages, **kwargs)
+
+        provider = CapturingProvider()
+        agent = Agent(provider)
+        seen = {}
+
+        def fake_shell_exec(**kwargs):
+            seen.update(kwargs)
+            return "服务已启动"
+
+        agent._executor.shell_exec_func = fake_shell_exec
+
+        displayed = "".join(agent.stream_chat("启动文件服务"))
+
+        self.assertEqual(displayed, "done")
+        self.assertEqual(seen["cmd"], "python3 {serverfile} -d {directory} -p {port}")
+        self.assertIn("服务已启动", provider.seen_messages[1][-1]["content"])
+
     def test_shell_exec_action_uses_top_level_template_values(self):
         agent = Agent(FakeProvider([["ok"]]))
         seen = {}
@@ -222,6 +293,27 @@ class AgentBehaviorTest(unittest.TestCase):
         self.assertEqual(seen["template_values"]["serverfile"], "/tmp/file_server.py")
         self.assertEqual(seen["template_values"]["directory"], "/tmp")
         self.assertEqual(seen["template_values"]["port"], 8123)
+
+    def test_action_execution_writes_success_and_failure_to_agent_log(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            executor = ActionExecutor(FakeProvider([["ok"]]), logs_dir=tmpdir)
+            executor.search_func = lambda query, max_results=5: "搜索结果: ok"
+
+            success = executor.execute("search", '{"query": "hello"}')
+            failure = executor.execute("shell_exec", "{}")
+
+            log_path = os.path.join(tmpdir, "agent.log")
+            self.assertFalse(success.is_error)
+            self.assertTrue(failure.is_error)
+            self.assertTrue(os.path.exists(log_path))
+            with open(log_path, "r", encoding="utf-8") as f:
+                content = f.read()
+            self.assertIn("status=SUCCESS", content)
+            self.assertIn("status=FAILURE", content)
+            self.assertIn("search", content)
+            self.assertIn("shell_exec", content)
+            self.assertIn("[Action:search status=OK]", content)
+            self.assertIn("缺少 cmd 参数", content)
 
     def test_server_shutdown_uses_shell_exec_kill_command(self):
         class CapturingProvider(FakeProvider):
