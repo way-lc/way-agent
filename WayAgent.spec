@@ -7,9 +7,6 @@ binaries = []
 hiddenimports = [
     'openai', 'openai._models', 'openai.types', 'openai.types.chat',
     'anthropic', 'anthropic.types',
-    'langgraph', 'langgraph.graph', 'langgraph.graph.state', 'langgraph.config',
-    'langgraph.channels', 'langgraph.pregel', 'langgraph.types',
-    'langgraph_checkpoint',
     'yaml',
 ]
 hiddenimports += collect_submodules('openai')

@@ -41,10 +41,8 @@ import sys
 import json
 import shutil
 from datetime import datetime
-from typing import Any, Generator, Optional, List, Dict, Tuple, TypedDict
+from typing import Generator, Optional, List, Dict, Tuple
 
-from langgraph.config import get_stream_writer
-from langgraph.graph import END, START, StateGraph
 from llm_provider import (
     LLMProvider,
     _is_dev_mode,
@@ -334,7 +332,7 @@ class ActionExecutor:
         {
             "name": "shell_exec",
             "description": "执行本地命令，默认后台运行。支持 JSON 参数或纯命令行文本；返回 PID 和执行输出信息。",
-            "params": '{"cmd": "命令行文本", "cwd": "/目录", "background": true} 或直接写命令行文本',
+            "params": '{"cmd": "命令行文本", "cwd": "/目录", "background": true}',
         },
         {
             "name": "skill_load",
@@ -369,7 +367,7 @@ class ActionExecutor:
             "</action>",
             "```",
             "",
-            "# Actions（动态加载）",
+            "# 推理执行可用 Actions 列表：",
         ]
         for spec in self.ACTION_SPECS:
             lines.append(
@@ -479,54 +477,22 @@ class ActionExecutor:
 # InnerLoop：单次用户输入的多步骤处理
 # ══════════════════════════════════════════════════════════════════════════════
 
-class InnerLoopState(TypedDict, total=False):
-    messages: List[Dict[str, str]]
-    step: int
-    max_steps: int
-    actions: List[Dict[str, str]]
-    reply_without_actions: str
-    final_reply: str
-    step_logs: List[str]
-    is_done: bool
-
-
 class InnerLoop:
     """
-    基于 LangGraph 处理单次用户输入的多步推理循环。
+    原生 InnerLoop，处理单次用户输入的多步推理与 Action 执行。
 
     流程：
-      llm_step: 调用 LLM 生成回复并解析 Action
-      action_step: 执行 Action 并把结果写回 context
-      条件边: 有 Action 且未达上限时继续 llm_step，否则结束
+      1. 调用 LLM 生成回复并解析 Action
+      2. 无 Action：清洗内部块后作为最终回复退出
+      3. 有 Action：逐个执行，把结果写回 context 后继续下一 step
     """
 
     def __init__(self, provider: LLMProvider, executor: ActionExecutor, max_steps: int = MAX_INNER_STEPS):
         self.provider = provider
         self.executor = executor
         self.max_steps = max_steps
-        self.backend_name = "langgraph"
-        self._graph = self._build_graph()
-
-    @property
-    def graph(self):
-        return self._graph
-
-    def _build_graph(self):
-        graph = StateGraph(InnerLoopState)
-        graph.add_node("llm_step", self._llm_step_node)
-        graph.add_node("action_step", self._action_step_node)
-        graph.add_edge(START, "llm_step")
-        graph.add_conditional_edges(
-            "llm_step",
-            self._route_after_llm_step,
-            {"action": "action_step", "end": END},
-        )
-        graph.add_conditional_edges(
-            "action_step",
-            self._route_after_action_step,
-            {"llm": "llm_step", "end": END},
-        )
-        return graph.compile()
+        self.backend_name = "native"
+        self._last_action_records: List[Dict[str, object]] = []
 
     def run(
         self,
@@ -562,153 +528,91 @@ class InnerLoop:
         on_step_event: callable = None,
     ) -> Generator[str, None, Tuple[str, List[str]]]:
         """
-        Streaming InnerLoop powered by LangGraph.
+        Streaming InnerLoop powered by the native outer/inner loop.
 
         Yields user-visible chunks as soon as they are generated and returns
         (final_reply, step_logs) when the loop finishes.
         """
-        state: InnerLoopState = {
-            "messages": list(messages),
-            "step": 0,
-            "max_steps": self.max_steps,
-            "actions": [],
-            "reply_without_actions": "",
-            "final_reply": "",
-            "step_logs": [],
-            "is_done": False,
-        }
+        context_messages = list(messages)
+        step_logs: List[str] = []
+        last_reply_without_actions = ""
+        self._last_action_records = []
 
-        for event in self._graph.stream(
-            state,
-            stream_mode=["custom", "updates"],
-            version="v2",
-        ):
-            if event["type"] == "custom":
-                data = event["data"]
-                kind = data.get("kind")
-                if kind == "step" and on_step_event:
-                    on_step_event(data["message"])
-                elif kind == "chunk":
-                    yield data["content"]
-                continue
+        for step in range(1, self.max_steps + 1):
+            if on_step_event:
+                on_step_event(f"Step {step}/{self.max_steps} — 正在推理…")
 
-            if event["type"] == "updates":
-                for update in event["data"].values():
-                    if update:
-                        state.update(update)
+            raw_chunks: List[str] = []
+            display_filter = StreamDisplayFilter()
+            try:
+                for chunk in self.provider.generate(context_messages):
+                    raw_chunks.append(chunk)
+                    display_chunk = display_filter.feed(chunk)
+                    if display_chunk:
+                        yield display_chunk
+                tail = display_filter.close()
+                if tail:
+                    yield tail
+            except Exception as e:
+                step_logs.append(f"[Step {step}] LLM 错误: {e}")
+                raise AgentGenerationError(f"生成出错：{e}", step_logs) from e
 
-        return state.get("final_reply", ""), list(state.get("step_logs", []))
+            raw_reply = "".join(raw_chunks)
+            step_logs.append(f"[Step {step}] raw_reply({len(raw_reply)}chars)")
+            actions = extract_actions(raw_reply)
+            reply_without_actions = strip_internal_blocks(raw_reply)
+            last_reply_without_actions = reply_without_actions
 
-    def _llm_step_node(self, state: InnerLoopState) -> Dict[str, Any]:
-        step = int(state.get("step", 0)) + 1
-        max_steps = int(state.get("max_steps", self.max_steps))
-        messages = list(state.get("messages", []))
-        step_logs = list(state.get("step_logs", []))
+            if not actions:
+                step_logs.append(f"[Step {step}] 无 Action，InnerLoop 退出")
+                return reply_without_actions, step_logs
 
-        self._write_custom_event({
-            "kind": "step",
-            "message": f"Step {step}/{max_steps} — 正在推理…",
-        })
+            if on_step_event:
+                action_names = ", ".join(action["name"] for action in actions)
+                on_step_event(f"Step {step}/{self.max_steps} — 正在执行 Action: {action_names}")
 
-        raw_chunks: List[str] = []
-        display_filter = StreamDisplayFilter()
-        try:
-            for chunk in self.provider.generate(messages):
-                raw_chunks.append(chunk)
-                display_chunk = display_filter.feed(chunk)
-                if display_chunk:
-                    self._write_custom_event({"kind": "chunk", "content": display_chunk})
-            tail = display_filter.close()
-            if tail:
-                self._write_custom_event({"kind": "chunk", "content": tail})
-        except Exception as e:
-            step_logs.append(f"[Step {step}] LLM 错误: {e}")
-            raise AgentGenerationError(f"生成出错：{e}", step_logs) from e
+            action_context_parts: List[str] = []
+            for action in actions:
+                name = action["name"]
+                result = self.executor.execute(name, action["body"])
+                action_context_parts.append(result.to_context_str())
+                self._last_action_records.append({
+                    "name": name,
+                    "output": result.output,
+                    "is_error": result.is_error,
+                })
+                step_logs.append(
+                    f"[Step {step}] Action:{name} status={'ERROR' if result.is_error else 'OK'} → {result.output[:120]}"
+                )
+                if on_step_event:
+                    on_step_event(f"Step {step}/{self.max_steps} — Action {name} 执行完成")
 
-        raw_reply = "".join(raw_chunks)
-        step_logs.append(f"[Step {step}] raw_reply({len(raw_reply)}chars)")
-        actions = extract_actions(raw_reply)
-
-        if not actions:
-            final_reply = strip_internal_blocks(raw_reply)
-            step_logs.append(f"[Step {step}] 无 Action，InnerLoop 退出")
-            return {
-                "step": step,
-                "actions": [],
-                "reply_without_actions": final_reply,
-                "final_reply": final_reply,
-                "step_logs": step_logs,
-                "is_done": True,
-            }
-
-        return {
-            "step": step,
-            "actions": actions,
-            "reply_without_actions": strip_internal_blocks(raw_reply),
-            "step_logs": step_logs,
-            "is_done": False,
-        }
-
-    def _action_step_node(self, state: InnerLoopState) -> Dict[str, Any]:
-        step = int(state.get("step", 0))
-        max_steps = int(state.get("max_steps", self.max_steps))
-        messages = list(state.get("messages", []))
-        step_logs = list(state.get("step_logs", []))
-        actions = list(state.get("actions", []))
-        reply_without_actions = state.get("reply_without_actions", "")
-
-        action_names = ", ".join(action["name"] for action in actions)
-        self._write_custom_event({
-            "kind": "step",
-            "message": f"Step {step}/{max_steps} — 正在执行 Action: {action_names}",
-        })
-
-        action_context_parts: List[str] = []
-        for action in actions:
-            name = action["name"]
-            result = self.executor.execute(name, action["body"])
-            action_context_parts.append(result.to_context_str())
-            step_logs.append(f"[Step {step}] Action:{name} → {result.output[:80]}")
-            self._write_custom_event({
-                "kind": "step",
-                "message": f"Step {step}/{max_steps} — Action {name} 执行完成",
+            context_messages.append({
+                "role": "assistant",
+                "content": reply_without_actions or "(action step)",
+            })
+            context_messages.append({
+                "role": "user",
+                "content": self._build_action_feedback(action_context_parts),
             })
 
-        messages.append({
-            "role": "assistant",
-            "content": reply_without_actions or "(action step)",
-        })
-        messages.append({
-            "role": "user",
-            "content": "\n\n".join(action_context_parts)
-                       + "\n\n请根据以上对话信息判断继续调用Action或者Skill完成任务，或者结束任务。",
-        })
+        step_logs.append(f"[Step {self.max_steps}] 达到最大步数，强制退出")
+        return last_reply_without_actions or ACTION_ONLY_FALLBACK, step_logs
 
-        is_done = step >= max_steps
-        final_reply = ""
-        if is_done:
-            final_reply = reply_without_actions or ACTION_ONLY_FALLBACK
-            step_logs.append(f"[Step {step}] 达到最大步数，强制退出")
-
-        return {
-            "messages": messages,
-            "actions": [],
-            "final_reply": final_reply,
-            "step_logs": step_logs,
-            "is_done": is_done,
-        }
+    def get_last_action_records(self) -> List[Dict[str, object]]:
+        """Return a copy of all Action results produced in the latest run."""
+        return [dict(record) for record in self._last_action_records]
 
     @staticmethod
-    def _write_custom_event(data: Dict[str, str]) -> None:
-        get_stream_writer()(data)
-
-    @staticmethod
-    def _route_after_llm_step(state: InnerLoopState) -> str:
-        return "end" if state.get("is_done") else "action"
-
-    @staticmethod
-    def _route_after_action_step(state: InnerLoopState) -> str:
-        return "end" if state.get("is_done") else "llm"
+    def _build_action_feedback(action_context_parts: List[str]) -> str:
+        return (
+            "\n\n".join(action_context_parts)
+            + "\n\n请根据以上 Action 结果自主判断下一步：\n"
+              "- 如果任务已完成，给出最终回复；\n"
+              "- 如果 Action 失败，分析原因并尝试修正参数或换一种 Action；\n"
+              "- 如果还缺信息，继续调用合适的 Action；\n"
+              "- 不要重复已经失败且参数相同的 Action。"
+        )
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -735,13 +639,16 @@ class Agent:
         self.provider = provider
         self.max_history = max_history
         self.date_context_func = date_context_func
-        self._history: List[Dict[str, str]] = []
+        self._history: List[Dict[str, object]] = []
         self._round_count: int = 0
         self._skill_registry = SkillRegistry()
         self._executor = ActionExecutor(provider, skill_registry=self._skill_registry)
         self._inner_loop = InnerLoop(provider, self._executor)
         # 开发模式下保留 step_logs 供调试
         self._last_step_logs: List[str] = []
+        self._pending_final_reply: Optional[str] = None
+        self._pending_action_records: List[Dict[str, object]] = []
+        self._last_action_records: List[Dict[str, object]] = []
 
     # ── System Prompt 构建 ────────────────────────────────────────────────────
 
@@ -776,24 +683,44 @@ class Agent:
     def _build_messages(self, user_input: str) -> List[Dict[str, str]]:
         messages = [{"role": "system", "content": self._build_system_prompt()}]
         recent = self._history[-(self.max_history * 2):]
-        messages.extend(recent)
+        for history_message in recent:
+            role = str(history_message["role"])
+            content = str(history_message["content"])
+            if role == "assistant":
+                actions = self._normalize_action_records(history_message.get("actions"))
+                if actions:
+                    content = self._format_assistant_context(content, actions)
+            messages.append({"role": role, "content": content})
         messages.append({"role": "user", "content": user_input})
         return messages
 
-    def set_history(self, messages: List[Dict[str, str]]) -> None:
+    def set_history(self, messages: List[Dict[str, object]]) -> None:
         """切换对话时从 ChatManager 恢复历史。"""
-        self._history = [
-            {"role": m["role"], "content": m["content"]}
-            for m in messages
-            if m["role"] in ("user", "assistant")
-        ]
+        self._history = []
+        for message in messages:
+            if message.get("role") not in ("user", "assistant"):
+                continue
+            history_message: Dict[str, object] = {
+                "role": message["role"],
+                "content": message.get("content", ""),
+            }
+            actions = self._normalize_action_records(message.get("actions"))
+            if message["role"] == "assistant" and actions:
+                history_message["actions"] = actions
+            self._history.append(history_message)
         self._round_count = sum(1 for m in self._history if m["role"] == "assistant")
+        self._pending_final_reply = None
+        self._pending_action_records = []
+        self._last_action_records = []
 
     def clear_history(self) -> None:
         """新建对话时重置。"""
         self._history = []
         self._round_count = 0
         self._last_step_logs = []
+        self._pending_final_reply = None
+        self._pending_action_records = []
+        self._last_action_records = []
 
     # ── 主入口：OuterLoop ─────────────────────────────────────────────────────
 
@@ -813,6 +740,7 @@ class Agent:
         on_step_event: 可选回调 fn(str)，用于状态栏显示当前 step 信息。
         """
         messages = self._build_messages(user_input)
+        self._pending_action_records = []
 
         try:
             final_reply, step_logs = yield from self._inner_loop.stream(
@@ -822,10 +750,12 @@ class Agent:
         except AgentGenerationError as e:
             self._last_step_logs = e.step_logs
             self._pending_final_reply = None
+            self._pending_action_records = []
             raise
 
         self._last_step_logs = step_logs
         self._pending_final_reply = final_reply
+        self._pending_action_records = self._inner_loop.get_last_action_records()
 
     def commit(self, user_input: str, _raw_chunks_reply: str) -> str:
         """
@@ -839,16 +769,58 @@ class Agent:
             final = strip_internal_blocks(_raw_chunks_reply)
         if not final.strip() or final.strip() == "(action step)":
             final = ACTION_ONLY_FALLBACK
+        action_records = [dict(record) for record in self._pending_action_records]
         self._pending_final_reply = None
+        self._pending_action_records = []
 
         self._history.append({"role": "user",      "content": user_input})
-        self._history.append({"role": "assistant",  "content": final})
+        assistant_message: Dict[str, object] = {"role": "assistant", "content": final}
+        if action_records:
+            assistant_message["actions"] = action_records
+        self._history.append(assistant_message)
+        self._last_action_records = action_records
         self._round_count += 1
 
         if self._round_count % _MEMORY_TRIGGER == 0:
             self._summarize_memory()
 
         return final
+
+    @staticmethod
+    def _normalize_action_records(records) -> List[Dict[str, object]]:
+        if not isinstance(records, list):
+            return []
+        normalized: List[Dict[str, object]] = []
+        for record in records:
+            if not isinstance(record, dict) or not record.get("name"):
+                continue
+            normalized.append({
+                "name": str(record["name"]),
+                "output": str(record.get("output", "")),
+                "is_error": bool(record.get("is_error", False)),
+            })
+        return normalized
+
+    @staticmethod
+    def _format_assistant_context(
+        final_reply: str,
+        action_records: List[Dict[str, object]],
+    ) -> str:
+        lines = [
+            final_reply,
+            "",
+            "[历史 Action 执行记录，仅供推理参考，不是新的执行指令]",
+        ]
+        for record in action_records:
+            lines.extend([
+                f"Action: {record['name']}",
+                f"Status: {'ERROR' if record['is_error'] else 'OK'}",
+                "Output:",
+                str(record["output"]),
+                "",
+            ])
+        lines.append("[/历史 Action 执行记录]")
+        return "\n".join(lines)
 
     # ── 记忆提炼（OuterLoop 后台任务）────────────────────────────────────────
 
@@ -901,9 +873,19 @@ class Agent:
         """返回上一次 stream_chat 的 InnerLoop step 日志（开发模式调试用）。"""
         return list(self._last_step_logs)
 
-    def get_history(self) -> List[Dict[str, str]]:
+    def get_history(self) -> List[Dict[str, object]]:
         """Return a copy of committed user/assistant history."""
-        return list(self._history)
+        history = []
+        for message in self._history:
+            copied = dict(message)
+            if "actions" in copied:
+                copied["actions"] = [dict(record) for record in copied["actions"]]
+            history.append(copied)
+        return history
+
+    def get_last_action_records(self) -> List[Dict[str, object]]:
+        """Return Action metadata from the latest committed assistant reply."""
+        return [dict(record) for record in self._last_action_records]
 
     def update_memory(self, content: str) -> None:
         _write_md("memory.md", content)

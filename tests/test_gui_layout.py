@@ -116,6 +116,24 @@ class GuiLayoutTest(unittest.TestCase):
         window._on_step_event("Step 2/10 — 不应覆盖")
         self.assertEqual(window.assistant_bubble.get_content(), "最终回复")
 
+    def test_finished_reply_persists_actions_without_showing_them_in_bubble(self):
+        window = ChatWindow()
+        window._last_user_input = "查天气"
+        window.assistant_bubble = window._add_bubble("assistant", "处理中")
+        actions = [{"name": "search", "output": "隐藏的搜索结果", "is_error": False}]
+
+        with patch.object(window.agent, "commit", return_value="最终回复"), \
+             patch.object(window.agent, "get_last_action_records", return_value=actions), \
+             patch.object(window.chat_manager, "add_message") as add_message, \
+             patch.object(window, "_load_conversations"):
+            window._on_finished("最终回复")
+
+        assistant_call = add_message.call_args_list[1]
+        self.assertEqual(assistant_call.args[:2], ("assistant", "最终回复"))
+        self.assertEqual(assistant_call.kwargs["actions"], actions)
+        self.assertEqual(window.assistant_bubble.get_content(), "最终回复")
+        self.assertNotIn("隐藏的搜索结果", window.assistant_bubble.get_content())
+
     def test_initial_selected_conversation_is_synced_to_agent_history(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             conversation = {
@@ -125,7 +143,13 @@ class GuiLayoutTest(unittest.TestCase):
                 "updated_at": "2026-07-02T10:00:00",
                 "messages": [
                     {"role": "user", "content": "上一轮问题"},
-                    {"role": "assistant", "content": "上一轮回答"},
+                    {
+                        "role": "assistant",
+                        "content": "上一轮回答",
+                        "actions": [
+                            {"name": "search", "output": "隐藏的搜索结果", "is_error": False}
+                        ],
+                    },
                 ],
             }
             with open(os.path.join(tmpdir, "conv-1.json"), "w", encoding="utf-8") as f:
@@ -143,6 +167,15 @@ class GuiLayoutTest(unittest.TestCase):
         history = window.agent.get_history()
         self.assertEqual(history[0]["content"], "上一轮问题")
         self.assertEqual(history[1]["content"], "上一轮回答")
+        self.assertEqual(history[1]["actions"][0]["name"], "search")
+
+        bubbles = [
+            window.chat_layout.itemAt(i).widget()
+            for i in range(window.chat_layout.count())
+            if isinstance(window.chat_layout.itemAt(i).widget(), MessageBubble)
+        ]
+        self.assertEqual(bubbles[-1].get_content(), "上一轮回答")
+        self.assertNotIn("隐藏的搜索结果", bubbles[-1].get_content())
 
 
 if __name__ == "__main__":

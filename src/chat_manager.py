@@ -93,7 +93,13 @@ class ChatManager:
                 self.current_conversation_id = list(self.conversations.keys())[0]
         return True
 
-    def add_message(self, role: str, content: str, model: str = None) -> None:
+    def add_message(
+        self,
+        role: str,
+        content: str,
+        model: str = None,
+        actions: Optional[List[dict]] = None,
+    ) -> None:
         if not self.current_conversation_id:
             self.create_conversation()
         conversation = self.conversations[self.current_conversation_id]
@@ -104,6 +110,8 @@ class ChatManager:
         }
         if model:
             entry["model"] = model
+        if role == "assistant" and actions:
+            entry["actions"] = [dict(action) for action in actions]
         conversation["messages"].append(entry)
         conversation["updated_at"] = datetime.now().isoformat()
 

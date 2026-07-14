@@ -28,11 +28,11 @@ class FakeProvider(LLMProvider):
 
 
 class AgentBehaviorTest(unittest.TestCase):
-    def test_inner_loop_is_backed_by_langgraph(self):
+    def test_inner_loop_uses_native_outer_inner_loop(self):
         agent = Agent(FakeProvider([["ok"]]))
 
-        self.assertEqual(agent._inner_loop.backend_name, "langgraph")
-        self.assertTrue(hasattr(agent._inner_loop.graph, "stream"))
+        self.assertEqual(agent._inner_loop.backend_name, "native")
+        self.assertFalse(hasattr(agent._inner_loop, "graph"))
 
     def test_stream_chat_yields_first_chunk_before_full_response_is_consumed(self):
         agent = Agent(FakeProvider([["Hel", "lo"]]))
@@ -119,7 +119,7 @@ class AgentBehaviorTest(unittest.TestCase):
                 self.seen_messages = []
 
             def generate(self, messages, **kwargs):
-                self.seen_messages.append(messages)
+                self.seen_messages.append([dict(message) for message in messages])
                 return super().generate(messages, **kwargs)
 
         provider = CapturingProvider()
@@ -130,6 +130,54 @@ class AgentBehaviorTest(unittest.TestCase):
 
         self.assertEqual(displayed, "done")
         self.assertIn("搜索结果: 特朗普新闻", provider.seen_messages[1][-1]["content"])
+
+    def test_committed_assistant_history_records_actions_separately(self):
+        provider = FakeProvider([
+            ['<action name="search">{"query": "上海天气"}</action>'],
+            ["上海今天晴。"],
+        ])
+        agent = Agent(provider)
+        agent._executor.search_func = lambda query, max_results=5: "搜索结果: 上海晴 28°C"
+
+        displayed = "".join(agent.stream_chat("上海天气"))
+        final = agent.commit("上海天气", displayed)
+
+        assistant = agent.get_history()[-1]
+        self.assertEqual(assistant["content"], "上海今天晴。")
+        self.assertEqual(assistant["actions"], [
+            {
+                "name": "search",
+                "output": "搜索结果: 上海晴 28°C",
+                "is_error": False,
+            }
+        ])
+        self.assertNotIn("搜索结果", assistant["content"])
+
+    def test_outer_loop_context_includes_previous_reply_and_action_results(self):
+        agent = Agent(FakeProvider([["ok"]]))
+        agent.set_history([
+            {"role": "user", "content": "上海天气"},
+            {
+                "role": "assistant",
+                "content": "上海今天晴。",
+                "actions": [
+                    {
+                        "name": "search",
+                        "output": "搜索结果: 上海晴 28°C",
+                        "is_error": False,
+                    }
+                ],
+            },
+        ])
+
+        messages = agent._build_messages("明天呢？")
+        previous_assistant = messages[-2]
+
+        self.assertEqual(previous_assistant["role"], "assistant")
+        self.assertIn("上海今天晴。", previous_assistant["content"])
+        self.assertIn("Action: search", previous_assistant["content"])
+        self.assertIn("搜索结果: 上海晴 28°C", previous_assistant["content"])
+        self.assertNotIn("actions", previous_assistant)
 
     def test_system_prompt_includes_date_context(self):
         agent = Agent(
@@ -160,7 +208,7 @@ class AgentBehaviorTest(unittest.TestCase):
 
         prompt = agent._build_messages("启动文件服务")[0]["content"]
 
-        self.assertIn("Actions（动态加载）", prompt)
+        self.assertIn("推理执行可用 Actions 列表", prompt)
         self.assertIn("shell_exec", prompt)
         self.assertIn("支持 JSON 参数或纯命令行文本", prompt)
         self.assertEqual(prompt.count("# Action 使用说明"), 1)
@@ -175,7 +223,7 @@ class AgentBehaviorTest(unittest.TestCase):
                 self.seen_messages = []
 
             def generate(self, messages, **kwargs):
-                self.seen_messages.append(messages)
+                self.seen_messages.append([dict(message) for message in messages])
                 return super().generate(messages, **kwargs)
 
         provider = CapturingProvider()
@@ -213,6 +261,40 @@ class AgentBehaviorTest(unittest.TestCase):
 
         self.assertEqual(displayed, "done")
         self.assertIn("命令输出: hello", provider.seen_messages[1][-1]["content"])
+
+    def test_failed_action_result_is_injected_and_loop_can_recover(self):
+        class CapturingProvider(FakeProvider):
+            def __init__(self):
+                super().__init__([
+                    ['<action name="shell_exec">{"cmd": "bad command"}</action>'],
+                    ['<action name="shell_exec">{"cmd": "good command"}</action>'],
+                    ["done"],
+                ])
+                self.seen_messages = []
+
+            def generate(self, messages, **kwargs):
+                self.seen_messages.append([dict(message) for message in messages])
+                return super().generate(messages, **kwargs)
+
+        provider = CapturingProvider()
+        agent = Agent(provider)
+        calls = []
+
+        def fake_shell_exec(**kwargs):
+            calls.append(kwargs["cmd"])
+            if kwargs["cmd"] == "bad command":
+                raise RuntimeError("command failed")
+            return "命令输出: fixed"
+
+        agent._executor.shell_exec_func = fake_shell_exec
+
+        displayed = "".join(agent.stream_chat("修复命令并执行"))
+
+        self.assertEqual(displayed, "done")
+        self.assertEqual(calls, ["bad command", "good command"])
+        self.assertIn("status=ERROR", provider.seen_messages[1][-1]["content"])
+        self.assertIn("不要重复已经失败且参数相同的 Action", provider.seen_messages[1][-1]["content"])
+        self.assertIn("命令输出: fixed", provider.seen_messages[2][-1]["content"])
 
     def test_tool_code_shell_exec_format_is_executed_as_action(self):
         class CapturingProvider(FakeProvider):

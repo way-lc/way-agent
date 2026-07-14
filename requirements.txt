@@ -4,4 +4,3 @@ anthropic==0.23.0
 pyyaml==6.0.1
 python-dotenv==1.0.1
 PyQt6==6.7.0
-langgraph>=1.2.7

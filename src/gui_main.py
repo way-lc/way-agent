@@ -685,7 +685,12 @@ class ChatWindow(QMainWindow):
             self.assistant_bubble.set_content(final_reply)
             self._scroll_bottom_soon()
         self.chat_manager.add_message("user",      self._last_user_input)
-        self.chat_manager.add_message("assistant", final_reply, model=self.agent.provider_name)
+        self.chat_manager.add_message(
+            "assistant",
+            final_reply,
+            model=self.agent.provider_name,
+            actions=self.agent.get_last_action_records(),
+        )
 
         self.statusBar().showMessage(f"已就绪 | Way Agent · {self.agent.provider_name}")
         self._load_conversations()
