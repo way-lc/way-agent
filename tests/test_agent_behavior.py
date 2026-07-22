@@ -7,7 +7,13 @@ from path_setup import ensure_src_path
 
 ensure_src_path()
 
-from agent import ActionExecutor, Agent, AgentGenerationError
+from agent import (
+    ToolExecutor,
+    Agent,
+    AgentGenerationError,
+    StreamDisplayFilter,
+    extract_tools,
+)
 from llm_provider import LLMProvider
 
 
@@ -29,6 +35,36 @@ class FakeProvider(LLMProvider):
 
 
 class AgentBehaviorTest(unittest.TestCase):
+    def test_extract_tools_accepts_new_and_legacy_tags(self):
+        calls = extract_tools(
+            '<tool name="search">{"query":"new"}</tool>'
+            '<action name="search">{"query":"legacy"}</action>'
+        )
+        self.assertEqual([call["name"] for call in calls], ["search", "search"])
+
+    def test_stream_filter_hides_tool_and_legacy_compatibility_blocks(self):
+        display_filter = StreamDisplayFilter()
+        chunks = [
+            "visible<to",
+            'ol name="search">secret</too',
+            "l>between<act",
+            'ion name="search">legacy</act',
+            "ion>after<tool_co",
+            'de>[{"name": "search"}]</tool_code>done',
+        ]
+
+        displayed = "".join(display_filter.feed(chunk) for chunk in chunks)
+        displayed += display_filter.close()
+
+        self.assertEqual(displayed, "visiblebetweenafterdone")
+
+    def test_system_prompt_advertises_only_tool_protocol(self):
+        prompt = Agent(FakeProvider([["ok"]]))._build_system_prompt()
+        self.assertIn("# Tool 使用说明", prompt)
+        self.assertIn('<tool name="tool_name">', prompt)
+        self.assertNotIn("# Action 使用说明", prompt)
+        self.assertNotIn('<action name="action_name">', prompt)
+
     def test_inner_loop_uses_native_outer_inner_loop(self):
         agent = Agent(FakeProvider([["ok"]]))
 
@@ -55,9 +91,9 @@ class AgentBehaviorTest(unittest.TestCase):
         self.assertEqual(final, "hello  world")
         self.assertEqual(agent.get_history()[-1]["content"], "hello  world")
 
-    def test_action_step_is_hidden_and_final_step_is_committed(self):
+    def test_tool_step_is_hidden_and_final_step_is_committed(self):
         provider = FakeProvider([
-            ['<action name="think">{"content": "internal"}</action>'],
+            ['<tool name="think">{"content": "internal"}</tool>'],
             ["final answer"],
         ])
         agent = Agent(provider)
@@ -71,7 +107,7 @@ class AgentBehaviorTest(unittest.TestCase):
 
     def test_stream_chat_emits_inner_loop_step_events(self):
         provider = FakeProvider([
-            ['<action name="think">{"content": "internal"}</action>'],
+            ['<tool name="think">{"content": "internal"}</tool>'],
             ["final answer"],
         ])
         agent = Agent(provider)
@@ -82,14 +118,14 @@ class AgentBehaviorTest(unittest.TestCase):
 
         self.assertEqual(displayed, "final answer")
         self.assertIn(f"Step 1/{max_steps} — 正在推理", events[0])
-        self.assertIn(f"Step 1/{max_steps} — 正在执行 Action: think", events)
-        self.assertIn(f"Step 1/{max_steps} — Action think 执行完成", events)
+        self.assertIn(f"Step 1/{max_steps} — 正在执行 Tool: think", events)
+        self.assertIn(f"Step 1/{max_steps} — Tool think 执行完成", events)
         self.assertIn(f"Step 2/{max_steps} — 正在推理", events[-1])
 
-    def test_action_only_turn_does_not_commit_internal_placeholder(self):
+    def test_tool_only_turn_does_not_commit_internal_placeholder(self):
         provider = FakeProvider([
-            ['<action name="think">{"content": "internal 1"}</action>'],
-            ['<action name="think">{"content": "internal 2"}</action>'],
+            ['<tool name="think">{"content": "internal 1"}</tool>'],
+            ['<tool name="think">{"content": "internal 2"}</tool>'],
         ])
         agent = Agent(provider)
         agent._inner_loop.max_steps = 2
@@ -97,7 +133,7 @@ class AgentBehaviorTest(unittest.TestCase):
         displayed = "".join(agent.stream_chat("keep using tools"))
         final = agent.commit("keep using tools", displayed)
 
-        self.assertNotEqual(final, "(action step)")
+        self.assertNotEqual(final, "(tool step)")
         self.assertNotEqual(final, "")
         self.assertIn("工具调用", final)
         self.assertEqual(agent.get_history()[-1]["content"], final)
@@ -110,11 +146,11 @@ class AgentBehaviorTest(unittest.TestCase):
 
         self.assertEqual(agent.get_history(), [])
 
-    def test_search_action_result_is_injected_into_followup_step(self):
+    def test_search_tool_result_is_injected_into_followup_step(self):
         class CapturingProvider(FakeProvider):
             def __init__(self):
                 super().__init__([
-                    ['<action name="search">{"query": "特朗普"}</action>'],
+                    ['<tool name="search">{"query": "特朗普"}</tool>'],
                     ["done"],
                 ])
                 self.seen_messages = []
@@ -132,9 +168,9 @@ class AgentBehaviorTest(unittest.TestCase):
         self.assertEqual(displayed, "done")
         self.assertIn("搜索结果: 特朗普新闻", provider.seen_messages[1][-1]["content"])
 
-    def test_committed_assistant_history_records_actions_separately(self):
+    def test_committed_assistant_history_records_tools_separately(self):
         provider = FakeProvider([
-            ['<action name="search">{"query": "上海天气"}</action>'],
+            ['<tool name="search">{"query": "上海天气"}</tool>'],
             ["上海今天晴。"],
         ])
         agent = Agent(provider)
@@ -145,7 +181,7 @@ class AgentBehaviorTest(unittest.TestCase):
 
         assistant = agent.get_history()[-1]
         self.assertEqual(assistant["content"], "上海今天晴。")
-        self.assertEqual(assistant["actions"], [
+        self.assertEqual(assistant["tools"], [
             {
                 "name": "search",
                 "output": "搜索结果: 上海晴 28°C",
@@ -154,7 +190,7 @@ class AgentBehaviorTest(unittest.TestCase):
         ])
         self.assertNotIn("搜索结果", assistant["content"])
 
-    def test_outer_loop_context_includes_previous_reply_and_action_results(self):
+    def test_outer_loop_context_includes_previous_reply_and_tool_results(self):
         agent = Agent(FakeProvider([["ok"]]))
         agent.set_history([
             {
@@ -166,7 +202,7 @@ class AgentBehaviorTest(unittest.TestCase):
                 "role": "assistant",
                 "content": "上海今天晴。",
                 "timestamp": "2026-07-21T09:00:05+08:00",
-                "actions": [
+                "tools": [
                     {
                         "name": "search",
                         "output": "搜索结果: 上海晴 28°C",
@@ -185,15 +221,54 @@ class AgentBehaviorTest(unittest.TestCase):
         self.assertEqual(previous_assistant["role"], "assistant")
         self.assertNotIn("消息时间:", previous_assistant["content"])
         self.assertIn("上海今天晴。", previous_assistant["content"])
-        self.assertIn("Action: search", previous_assistant["content"])
+        self.assertIn("Tool: search", previous_assistant["content"])
         self.assertIn("搜索结果: 上海晴 28°C", previous_assistant["content"])
-        self.assertNotIn("actions", previous_assistant)
+        self.assertNotIn("tools", previous_assistant)
         self.assertIn("消息时间: 2026-07-22T10:15:30+08:00", messages[-1]["content"])
         self.assertIn("明天呢？", messages[-1]["content"])
         self.assertEqual(
             agent.get_history()[1]["timestamp"],
             "2026-07-21T09:00:05+08:00",
         )
+
+    def test_legacy_actions_are_normalized_to_tools_when_history_loads(self):
+        agent = Agent(FakeProvider([["ok"]]))
+        agent.set_history([{
+            "role": "assistant",
+            "content": "历史回复",
+            "actions": [{
+                "name": "search",
+                "output": "legacy",
+                "is_error": False,
+            }],
+        }])
+
+        history = agent.get_history()
+
+        self.assertEqual(history[0]["tools"][0]["output"], "legacy")
+        self.assertNotIn("actions", history[0])
+
+    def test_tools_metadata_takes_precedence_over_legacy_compatibility_actions(self):
+        agent = Agent(FakeProvider([["ok"]]))
+        agent.set_history([{
+            "role": "assistant",
+            "content": "历史回复",
+            "tools": [{
+                "name": "search",
+                "output": "current",
+                "is_error": False,
+            }],
+            "actions": [{
+                "name": "search",
+                "output": "legacy",
+                "is_error": False,
+            }],
+        }])
+
+        history = agent.get_history()
+
+        self.assertEqual(history[0]["tools"][0]["output"], "current")
+        self.assertNotIn("actions", history[0])
 
     def test_history_preserves_and_normalizes_legacy_message_timestamps(self):
         agent = Agent(FakeProvider([["ok"]]))
@@ -283,21 +358,21 @@ class AgentBehaviorTest(unittest.TestCase):
         self.assertNotIn("skill_run", prompt)
         self.assertNotIn("/Users/liuchong/workspace/bin/file_server.py", prompt)
 
-    def test_system_prompt_includes_dynamic_action_catalog(self):
+    def test_system_prompt_includes_dynamic_tool_catalog(self):
         agent = Agent(FakeProvider([["ok"]]))
 
         prompt = agent._build_messages("启动文件服务")[0]["content"]
 
-        self.assertIn("推理执行可用 Actions 列表", prompt)
+        self.assertIn("推理执行可用 Tools 列表", prompt)
         self.assertIn("shell_exec", prompt)
         self.assertIn("支持 JSON 参数或纯命令行文本", prompt)
-        self.assertEqual(prompt.count("# Action 使用说明"), 1)
+        self.assertEqual(prompt.count("# Tool 使用说明"), 1)
 
     def test_skill_load_result_is_injected_into_followup_step(self):
         class CapturingProvider(FakeProvider):
             def __init__(self):
                 super().__init__([
-                    ['<action name="skill_load">{"skill": "file_server"}</action>'],
+                    ['<tool name="skill_load">{"skill": "file_server"}</tool>'],
                     ["ready"],
                 ])
                 self.seen_messages = []
@@ -320,11 +395,11 @@ class AgentBehaviorTest(unittest.TestCase):
         self.assertNotIn("shell_run_cmd", provider.seen_messages[1][-1]["content"])
         self.assertNotIn("skill_run", provider.seen_messages[1][-1]["content"])
 
-    def test_shell_exec_action_result_is_injected_into_followup_step(self):
+    def test_shell_exec_tool_result_is_injected_into_followup_step(self):
         class CapturingProvider(FakeProvider):
             def __init__(self):
                 super().__init__([
-                    ['<action name="shell_exec">{"cmd": "echo hello"}</action>'],
+                    ['<tool name="shell_exec">{"cmd": "echo hello"}</tool>'],
                     ["done"],
                 ])
                 self.seen_messages = []
@@ -342,12 +417,12 @@ class AgentBehaviorTest(unittest.TestCase):
         self.assertEqual(displayed, "done")
         self.assertIn("命令输出: hello", provider.seen_messages[1][-1]["content"])
 
-    def test_failed_action_result_is_injected_and_loop_can_recover(self):
+    def test_failed_tool_result_is_injected_and_loop_can_recover(self):
         class CapturingProvider(FakeProvider):
             def __init__(self):
                 super().__init__([
-                    ['<action name="shell_exec">{"cmd": "bad command"}</action>'],
-                    ['<action name="shell_exec">{"cmd": "good command"}</action>'],
+                    ['<tool name="shell_exec">{"cmd": "bad command"}</tool>'],
+                    ['<tool name="shell_exec">{"cmd": "good command"}</tool>'],
                     ["done"],
                 ])
                 self.seen_messages = []
@@ -373,10 +448,10 @@ class AgentBehaviorTest(unittest.TestCase):
         self.assertEqual(displayed, "done")
         self.assertEqual(calls, ["bad command", "good command"])
         self.assertIn("status=ERROR", provider.seen_messages[1][-1]["content"])
-        self.assertIn("不要重复已经失败且参数相同的 Action", provider.seen_messages[1][-1]["content"])
+        self.assertIn("不要重复已经失败且参数相同的 Tool", provider.seen_messages[1][-1]["content"])
         self.assertIn("命令输出: fixed", provider.seen_messages[2][-1]["content"])
 
-    def test_tool_code_shell_exec_format_is_executed_as_action(self):
+    def test_tool_code_shell_exec_format_is_executed_as_tool(self):
         class CapturingProvider(FakeProvider):
             def __init__(self):
                 super().__init__([
@@ -406,11 +481,11 @@ class AgentBehaviorTest(unittest.TestCase):
         self.assertFalse(seen["background"])
         self.assertIn("命令输出: hello", provider.seen_messages[1][-1]["content"])
 
-    def test_shell_exec_action_accepts_plain_command_body(self):
+    def test_shell_exec_tool_accepts_plain_command_body(self):
         class CapturingProvider(FakeProvider):
             def __init__(self):
                 super().__init__([
-                    ['<action name="shell_exec">python3 {serverfile} -d {directory} -p {port}</action>'],
+                    ['<tool name="shell_exec">python3 {serverfile} -d {directory} -p {port}</tool>'],
                     ["done"],
                 ])
                 self.seen_messages = []
@@ -435,7 +510,7 @@ class AgentBehaviorTest(unittest.TestCase):
         self.assertEqual(seen["cmd"], "python3 {serverfile} -d {directory} -p {port}")
         self.assertIn("服务已启动", provider.seen_messages[1][-1]["content"])
 
-    def test_shell_exec_action_uses_top_level_template_values(self):
+    def test_shell_exec_tool_uses_top_level_template_values(self):
         agent = Agent(FakeProvider([["ok"]]))
         seen = {}
 
@@ -456,9 +531,9 @@ class AgentBehaviorTest(unittest.TestCase):
         self.assertEqual(seen["template_values"]["directory"], "/tmp")
         self.assertEqual(seen["template_values"]["port"], 8123)
 
-    def test_action_execution_writes_success_and_failure_to_agent_log(self):
+    def test_tool_execution_writes_success_and_failure_to_agent_log(self):
         with tempfile.TemporaryDirectory() as tmpdir:
-            executor = ActionExecutor(FakeProvider([["ok"]]), logs_dir=tmpdir)
+            executor = ToolExecutor(FakeProvider([["ok"]]), logs_dir=tmpdir)
             executor.search_func = lambda query, max_results=5: "搜索结果: ok"
 
             success = executor.execute("search", '{"query": "hello"}')
@@ -474,14 +549,15 @@ class AgentBehaviorTest(unittest.TestCase):
             self.assertIn("status=FAILURE", content)
             self.assertIn("search", content)
             self.assertIn("shell_exec", content)
-            self.assertIn("[Action:search status=OK]", content)
+            self.assertIn("[Tool:search status=OK]", content)
+            self.assertIn("Tool executed: search", content)
             self.assertIn("缺少 cmd 参数", content)
 
     def test_server_shutdown_uses_shell_exec_kill_command(self):
         class CapturingProvider(FakeProvider):
             def __init__(self):
                 super().__init__([
-                    ['<action name="shell_exec">{"cmd": ["kill", "6789"]}</action>'],
+                    ['<tool name="shell_exec">{"cmd": ["kill", "6789"]}</tool>'],
                     ["closed"],
                 ])
                 self.seen_messages = []

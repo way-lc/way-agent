@@ -16,19 +16,19 @@ agent.py — Way Agent 核心
   ┌─────────────────────────────────────────────────────────┐
   │  InnerLoop（每次 LLM 调用为一个 step）                    │
   │    step 1：LLM 生成回复（可能包含 <think> 推理块）         │
-  │    step 2：解析回复，检测是否有 Action 指令                │
-  │      - 有 Action → 执行 Action → 结果写回 context         │
+  │    step 2：解析回复，检测是否有 Tool 指令                  │
+  │      - 有 Tool → 执行 Tool → 结果写回 context             │
   │                  → 继续下一 step（loop）                  │
-  │      - 无 Action（纯文本）→ 作为最终回复 → 退出 InnerLoop  │
+  │      - 无 Tool（纯文本）→ 作为最终回复 → 退出 InnerLoop   │
   │    step 上限：MAX_STEPS，防止无限循环                      │
   └─────────────────────────────────────────────────────────┘
 
-Action 格式（在 LLM 回复中内嵌）：
-  <action name="tool_name">
+Tool 格式（在 LLM 回复中内嵌）：
+  <tool name="tool_name">
   { "param": "value" }
-  </action>
+  </tool>
 
-内置 Action：
+内置 Tool：
   - search     : 联网搜索（当 provider 不支持时降级到提示文字）
   - memory_add : 主动往 memory.md 追加一条记忆
   - think      : 纯推理步骤，结果不展示给用户（<think>...</think>）
@@ -63,10 +63,13 @@ from skill_registry import SkillRegistry
 MAX_INNER_STEPS = 10          # InnerLoop 最大 step 数，防止死循环
 _MEMORY_TRIGGER = 5          # 每多少轮触发一次记忆提炼
 _SUMMARY_WINDOW = 20         # 提炼时取最近多少条消息
-ACTION_ONLY_FALLBACK = "工具调用已执行，但模型没有生成最终回答。请换个问法或稍后重试。"
+TOOL_ONLY_FALLBACK = "工具调用已执行，但模型没有生成最终回答。请换个问法或稍后重试。"
 
-# Action 标签正则
-_ACTION_RE = re.compile(
+_TOOL_RE = re.compile(
+    r"<tool\s+name=['\"](?P<name>\w+)['\"]>\s*(?P<body>.*?)\s*</tool>",
+    re.DOTALL | re.IGNORECASE,
+)
+_LEGACY_ACTION_RE = re.compile(
     r"<action\s+name=['\"](?P<name>\w+)['\"]>\s*(?P<body>.*?)\s*</action>",
     re.DOTALL | re.IGNORECASE,
 )
@@ -84,17 +87,19 @@ class AgentGenerationError(RuntimeError):
 
 
 def strip_internal_blocks(text: str) -> str:
-    """Remove internal think/action blocks before displaying or persisting text."""
-    without_actions = _ACTION_RE.sub("", text)
-    without_tool_code = _TOOL_CODE_RE.sub("", without_actions)
+    """Remove internal think/tool blocks before displaying or persisting text."""
+    without_tools = _TOOL_RE.sub("", text)
+    without_tools = _LEGACY_ACTION_RE.sub("", without_tools)
+    without_tool_code = _TOOL_CODE_RE.sub("", without_tools)
     return _THINK_RE.sub("", without_tool_code).strip()
 
 
-def extract_actions(text: str) -> List[Dict[str, str]]:
-    """Extract project Action tags and compatible tool_code calls."""
-    actions = [
+def extract_tools(text: str) -> List[Dict[str, str]]:
+    """Extract Tool tags and legacy Action tags at the input boundary."""
+    tools = [
         {"name": name, "body": body}
-        for name, body in _ACTION_RE.findall(text)
+        for pattern in (_TOOL_RE, _LEGACY_ACTION_RE)
+        for name, body in pattern.findall(text)
     ]
     for tool_code in _TOOL_CODE_RE.findall(text):
         try:
@@ -116,13 +121,13 @@ def extract_actions(text: str) -> List[Dict[str, str]]:
                 body = arguments
             else:
                 body = json.dumps(arguments, ensure_ascii=False)
-            actions.append({"name": str(name), "body": body})
-    return actions
+            tools.append({"name": str(name), "body": body})
+    return tools
 
 
 class StreamDisplayFilter:
     """
-    Incrementally removes internal <think> and <action> blocks from streamed text.
+    Incrementally removes internal <think>, <tool>, and legacy <action> blocks.
 
     The filter keeps a small buffer around possible tag boundaries so partial tags
     split across provider chunks are not leaked into the UI.
@@ -130,13 +135,15 @@ class StreamDisplayFilter:
 
     THINK_OPEN = "<think>"
     THINK_CLOSE = "</think>"
-    ACTION_CLOSE = "</action>"
+    TOOL_CLOSE = "</tool>"
+    LEGACY_ACTION_CLOSE = "</action>"
     TOOL_CODE_OPEN = "<tool_code>"
     TOOL_CODE_CLOSE = "</tool_code>"
 
     def __init__(self):
         self._buffer = ""
         self._mode = "normal"
+        self._mode_close = self.TOOL_CLOSE
 
     def feed(self, text: str) -> str:
         self._buffer += text
@@ -159,12 +166,12 @@ class StreamDisplayFilter:
                 self._mode = "normal"
                 continue
 
-            if self._mode == "action":
-                idx = lower.find(self.ACTION_CLOSE)
+            if self._mode == "tool":
+                idx = lower.find(self._mode_close)
                 if idx < 0:
-                    self._trim_hidden_buffer(self.ACTION_CLOSE, final)
+                    self._trim_hidden_buffer(self._mode_close, final)
                     break
-                self._buffer = self._buffer[idx + len(self.ACTION_CLOSE):]
+                self._buffer = self._buffer[idx + len(self._mode_close):]
                 self._mode = "normal"
                 continue
 
@@ -198,10 +205,11 @@ class StreamDisplayFilter:
                 self._mode = "tool_code"
                 continue
 
-            action_open = re.match(r"<action\s+name=['\"]\w+['\"]\s*>", self._buffer, re.IGNORECASE)
-            if action_open:
-                self._buffer = self._buffer[action_open.end():]
-                self._mode = "action"
+            tool_open = re.match(r"<(tool|action)\s+name=['\"]\w+['\"]\s*>", self._buffer, re.IGNORECASE)
+            if tool_open:
+                self._buffer = self._buffer[tool_open.end():]
+                self._mode = "tool"
+                self._mode_close = "</tool>" if tool_open.group(1).lower() == "tool" else self.LEGACY_ACTION_CLOSE
                 continue
 
             if self._could_be_internal_tag(lower) and not final:
@@ -223,6 +231,8 @@ class StreamDisplayFilter:
     def _could_be_internal_tag(text: str) -> bool:
         return (
             StreamDisplayFilter.THINK_OPEN.startswith(text)
+            or "<tool".startswith(text)
+            or text.startswith("<tool")
             or "<action".startswith(text)
             or text.startswith("<action")
             or StreamDisplayFilter.TOOL_CODE_OPEN.startswith(text)
@@ -264,7 +274,7 @@ def _get_agent_files_dir() -> str:
 
 
 def _get_logs_dir() -> str:
-    """Return the writable logs directory for Action failures."""
+    """Return the writable logs directory for Tool failures."""
     if _is_dev_mode():
         return os.path.join(os.path.dirname(get_project_dir()), "logs")
     return os.path.join(get_user_data_dir(), "logs")
@@ -288,32 +298,32 @@ def _write_md(filename: str, content: str) -> None:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Action 执行器
+# Tool 执行器
 # ══════════════════════════════════════════════════════════════════════════════
 
-class ActionResult:
-    """Action 执行结果，注入回 context 供下一 step 使用。"""
-    def __init__(self, action_name: str, output: str, is_error: bool = False):
-        self.action_name = action_name
+class ToolResult:
+    """Tool 执行结果，注入回 context 供下一 step 使用。"""
+    def __init__(self, tool_name: str, output: str, is_error: bool = False):
+        self.tool_name = tool_name
         self.output = output
         self.is_error = is_error
 
     def to_context_str(self) -> str:
         status = "ERROR" if self.is_error else "OK"
         return (
-            f"[Action:{self.action_name} status={status}]\n"
+            f"[Tool:{self.tool_name} status={status}]\n"
             f"{self.output}\n"
-            f"[/Action:{self.action_name}]"
+            f"[/Tool:{self.tool_name}]"
         )
 
 
-class ActionExecutor:
+class ToolExecutor:
     """
-    内置 Action 执行器。
-    每个 action 方法签名：def _exec_<name>(self, params: dict) -> ActionResult
+    内置 Tool 执行器。
+    每个 tool 方法签名：def _exec_<name>(self, params: dict) -> ToolResult
     """
 
-    ACTION_SPECS = (
+    TOOL_SPECS = (
         {
             "name": "search",
             "description": "百度联网搜索。查询当天日期、天气、新闻、价格等实时信息时应优先使用。",
@@ -336,7 +346,7 @@ class ActionExecutor:
         },
         {
             "name": "skill_load",
-            "description": "加载 Skill 详细动作说明。加载后按照说明继续调用具体 Action。",
+            "description": "加载 Skill 详细动作说明。加载后按照说明继续调用具体 Tool。",
             "params": '{"skill": "skill_name"}',
         },
     )
@@ -356,29 +366,29 @@ class ActionExecutor:
         self.logs_dir = logs_dir or _get_logs_dir()
 
     def catalog_prompt(self) -> str:
-        """Return the dynamic Action catalog injected into the system prompt."""
+        """Return the dynamic Tool catalog injected into the system prompt."""
         lines = [
-            "# Action 使用说明",
-            "当你需要执行某个操作时，在回复中嵌入如下格式的 Action 标签：",
+            "# Tool 使用说明",
+            "当你需要执行某个操作时，在回复中嵌入如下格式的 Tool 标签：",
             "",
             "```",
-            "<action name=\"action_name\">",
+            "<tool name=\"tool_name\">",
             '{ "param": "value" }',
-            "</action>",
+            "</tool>",
             "```",
             "",
-            "# 推理执行可用 Actions 列表：",
+            "# 推理执行可用 Tools 列表：",
         ]
-        for spec in self.ACTION_SPECS:
+        for spec in self.TOOL_SPECS:
             lines.append(
                 f"- `{spec['name']}`: {spec['description']} 参数: `{spec['params']}`"
             )
         lines.append("")
-        lines.append("普通回复无需使用 Action。")
+        lines.append("普通回复无需使用 Tool。")
         return "\n".join(lines)
 
-    def execute(self, name: str, body: str) -> ActionResult:
-        """解析 body JSON 并调用对应 action。"""
+    def execute(self, name: str, body: str) -> ToolResult:
+        """解析 body JSON 并调用对应 tool。"""
         try:
             params = json.loads(body) if body.strip() else {}
         except json.JSONDecodeError:
@@ -386,20 +396,20 @@ class ActionExecutor:
 
         handler = getattr(self, f"_exec_{name}", None)
         if handler is None:
-            result = ActionResult(name, f"未知 Action: {name}", is_error=True)
-            self._log_action_result(name, body, result)
+            result = ToolResult(name, f"未知 Tool: {name}", is_error=True)
+            self._log_tool_result(name, body, result)
             return result
         try:
             result = handler(params)
-            self._log_action_result(name, body, result)
+            self._log_tool_result(name, body, result)
             return result
         except Exception as e:
-            output = f"Action 执行出错: {e}"
-            result = ActionResult(name, output, is_error=True)
-            self._log_action_result(name, body, result)
+            output = f"Tool 执行出错: {e}"
+            result = ToolResult(name, output, is_error=True)
+            self._log_tool_result(name, body, result)
             return result
 
-    def _log_action_result(self, name: str, body: str, result: ActionResult) -> None:
+    def _log_tool_result(self, name: str, body: str, result: ToolResult) -> None:
         try:
             os.makedirs(self.logs_dir, exist_ok=True)
             path = os.path.join(self.logs_dir, "agent.log")
@@ -407,30 +417,30 @@ class ActionExecutor:
             status = "FAILURE" if result.is_error else "SUCCESS"
             with open(path, "a", encoding="utf-8") as f:
                 f.write(
-                    f"[{timestamp}] Action executed: {name} status={status}\n"
+                    f"[{timestamp}] Tool executed: {name} status={status}\n"
                     f"body: {body}\n"
                     f"result:\n{result.to_context_str()}\n\n"
                 )
         except Exception:
             pass
 
-    # ── 内置 Actions ──────────────────────────────────────────────────────────
+    # ── 内置 Tools ────────────────────────────────────────────────────────────
 
-    def _exec_search(self, params: dict) -> ActionResult:
+    def _exec_search(self, params: dict) -> ToolResult:
         """通过百度 HTTP 搜索页模拟联网搜索。"""
         query = params.get("query", "").strip()
         max_results = int(params.get("max_results", 5) or 5)
         if not query:
-            return ActionResult("search", "缺少 query 参数", is_error=True)
-        return ActionResult("search", self.search_func(query, max_results=max_results))
+            return ToolResult("search", "缺少 query 参数", is_error=True)
+        return ToolResult("search", self.search_func(query, max_results=max_results))
 
-    def _exec_shell_exec(self, params: dict) -> ActionResult:
+    def _exec_shell_exec(self, params: dict) -> ToolResult:
         """执行本地命令行工具。"""
         cmd = params.get("cmd") if "cmd" in params else params.get("command")
         if cmd is None:
             cmd = params.get("raw")
         if not cmd:
-            return ActionResult("shell_exec", "缺少 cmd 参数", is_error=True)
+            return ToolResult("shell_exec", "缺少 cmd 参数", is_error=True)
         template_values = params.get("template_values") or params.get("values") or {}
         if not isinstance(template_values, dict):
             template_values = {}
@@ -445,32 +455,32 @@ class ActionExecutor:
             success_template=params.get("success_template"),
             template_values=template_values,
         )
-        return ActionResult("shell_exec", output)
+        return ToolResult("shell_exec", output)
 
-    def _exec_memory_add(self, params: dict) -> ActionResult:
+    def _exec_memory_add(self, params: dict) -> ToolResult:
         """主动往 memory.md 追加一条记忆。"""
         item = params.get("item", "").strip()
         if not item:
-            return ActionResult("memory_add", "缺少 item 参数", is_error=True)
+            return ToolResult("memory_add", "缺少 item 参数", is_error=True)
         existing = _read_md("memory.md")
         timestamp = datetime.now().strftime("%Y-%m-%d")
         new_line = f"- [{timestamp}] {item}"
         updated = existing + "\n" + new_line if existing else new_line
         _write_md("memory.md", updated)
-        return ActionResult("memory_add", f"已记忆：{item}")
+        return ToolResult("memory_add", f"已记忆：{item}")
 
-    def _exec_think(self, params: dict) -> ActionResult:
+    def _exec_think(self, params: dict) -> ToolResult:
         """纯推理步骤，结果不展示给用户，但注入 context 供后续步骤参考。"""
         thought = params.get("content", "")
-        return ActionResult("think", f"[推理]\n{thought}")
+        return ToolResult("think", f"[推理]\n{thought}")
 
-    def _exec_skill_load(self, params: dict) -> ActionResult:
+    def _exec_skill_load(self, params: dict) -> ToolResult:
         """加载某个 Skill 的详细动作说明，供后续 step 使用。"""
         skill_name = (params.get("skill") or params.get("name") or "").strip()
         if not skill_name:
-            return ActionResult("skill_load", "缺少 skill 参数", is_error=True)
+            return ToolResult("skill_load", "缺少 skill 参数", is_error=True)
         details = self.skill_registry.load_details(skill_name)
-        return ActionResult("skill_load", details)
+        return ToolResult("skill_load", details)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -479,20 +489,20 @@ class ActionExecutor:
 
 class InnerLoop:
     """
-    原生 InnerLoop，处理单次用户输入的多步推理与 Action 执行。
+    原生 InnerLoop，处理单次用户输入的多步推理与 Tool 执行。
 
     流程：
-      1. 调用 LLM 生成回复并解析 Action
-      2. 无 Action：清洗内部块后作为最终回复退出
-      3. 有 Action：逐个执行，把结果写回 context 后继续下一 step
+      1. 调用 LLM 生成回复并解析 Tool
+      2. 无 Tool：清洗内部块后作为最终回复退出
+      3. 有 Tool：逐个执行，把结果写回 context 后继续下一 step
     """
 
-    def __init__(self, provider: LLMProvider, executor: ActionExecutor, max_steps: int = MAX_INNER_STEPS):
+    def __init__(self, provider: LLMProvider, executor: ToolExecutor, max_steps: int = MAX_INNER_STEPS):
         self.provider = provider
         self.executor = executor
         self.max_steps = max_steps
         self.backend_name = "native"
-        self._last_action_records: List[Dict[str, object]] = []
+        self._last_tool_records: List[Dict[str, object]] = []
 
     def run(
         self,
@@ -510,7 +520,7 @@ class InnerLoop:
 
         返回：
             (final_reply, step_logs)
-            - final_reply: 去掉 think 块和 action 块后的最终纯文本回复
+            - final_reply: 去掉 think 块和 tool 块后的最终纯文本回复
             - step_logs  : 每步的调试日志（开发模式显示）
         """
         stream = self.stream(messages, on_step_event=on_step_event)
@@ -535,8 +545,8 @@ class InnerLoop:
         """
         context_messages = list(messages)
         step_logs: List[str] = []
-        last_reply_without_actions = ""
-        self._last_action_records = []
+        last_reply_without_tools = ""
+        self._last_tool_records = []
 
         for step in range(1, self.max_steps + 1):
             if on_step_event:
@@ -559,59 +569,59 @@ class InnerLoop:
 
             raw_reply = "".join(raw_chunks)
             step_logs.append(f"[Step {step}] raw_reply({len(raw_reply)}chars)")
-            actions = extract_actions(raw_reply)
-            reply_without_actions = strip_internal_blocks(raw_reply)
-            last_reply_without_actions = reply_without_actions
+            tools = extract_tools(raw_reply)
+            reply_without_tools = strip_internal_blocks(raw_reply)
+            last_reply_without_tools = reply_without_tools
 
-            if not actions:
-                step_logs.append(f"[Step {step}] 无 Action，InnerLoop 退出")
-                return reply_without_actions, step_logs
+            if not tools:
+                step_logs.append(f"[Step {step}] 无 Tool，InnerLoop 退出")
+                return reply_without_tools, step_logs
 
             if on_step_event:
-                action_names = ", ".join(action["name"] for action in actions)
-                on_step_event(f"Step {step}/{self.max_steps} — 正在执行 Action: {action_names}")
+                tool_names = ", ".join(tool["name"] for tool in tools)
+                on_step_event(f"Step {step}/{self.max_steps} — 正在执行 Tool: {tool_names}")
 
-            action_context_parts: List[str] = []
-            for action in actions:
-                name = action["name"]
-                result = self.executor.execute(name, action["body"])
-                action_context_parts.append(result.to_context_str())
-                self._last_action_records.append({
+            tool_context_parts: List[str] = []
+            for tool in tools:
+                name = tool["name"]
+                result = self.executor.execute(name, tool["body"])
+                tool_context_parts.append(result.to_context_str())
+                self._last_tool_records.append({
                     "name": name,
                     "output": result.output,
                     "is_error": result.is_error,
                 })
                 step_logs.append(
-                    f"[Step {step}] Action:{name} status={'ERROR' if result.is_error else 'OK'} → {result.output[:120]}"
+                    f"[Step {step}] Tool:{name} status={'ERROR' if result.is_error else 'OK'} → {result.output[:120]}"
                 )
                 if on_step_event:
-                    on_step_event(f"Step {step}/{self.max_steps} — Action {name} 执行完成")
+                    on_step_event(f"Step {step}/{self.max_steps} — Tool {name} 执行完成")
 
             context_messages.append({
                 "role": "assistant",
-                "content": reply_without_actions or "(action step)",
+                "content": reply_without_tools or "(tool step)",
             })
             context_messages.append({
                 "role": "user",
-                "content": self._build_action_feedback(action_context_parts),
+                "content": self._build_tool_feedback(tool_context_parts),
             })
 
         step_logs.append(f"[Step {self.max_steps}] 达到最大步数，强制退出")
-        return last_reply_without_actions or ACTION_ONLY_FALLBACK, step_logs
+        return last_reply_without_tools or TOOL_ONLY_FALLBACK, step_logs
 
-    def get_last_action_records(self) -> List[Dict[str, object]]:
-        """Return a copy of all Action results produced in the latest run."""
-        return [dict(record) for record in self._last_action_records]
+    def get_last_tool_records(self) -> List[Dict[str, object]]:
+        """Return a copy of all Tool results produced in the latest run."""
+        return [dict(record) for record in self._last_tool_records]
 
     @staticmethod
-    def _build_action_feedback(action_context_parts: List[str]) -> str:
+    def _build_tool_feedback(tool_context_parts: List[str]) -> str:
         return (
-            "\n\n".join(action_context_parts)
-            + "\n\n请根据以上 Action 结果自主判断下一步：\n"
+            "\n\n".join(tool_context_parts)
+            + "\n\n请根据以上 Tool 结果自主判断下一步：\n"
               "- 如果任务已完成，给出最终回复；\n"
-              "- 如果 Action 失败，分析原因并尝试修正参数或换一种 Action；\n"
-              "- 如果还缺信息，继续调用合适的 Action；\n"
-              "- 不要重复已经失败且参数相同的 Action。"
+              "- 如果 Tool 失败，分析原因并尝试修正参数或换一种 Tool；\n"
+              "- 如果还缺信息，继续调用合适的 Tool；\n"
+              "- 不要重复已经失败且参数相同的 Tool。"
         )
 
 
@@ -631,8 +641,8 @@ class Agent:
 
     InnerLoop（在 Agent 内部）：
       - 最多 MAX_INNER_STEPS 步
-      - 每步调用 LLM，解析 Action 指令并执行
-      - 无 Action 时退出，返回最终回复
+      - 每步调用 LLM，解析 Tool 指令并执行
+      - 无 Tool 时退出，返回最终回复
     """
 
     def __init__(self, provider: LLMProvider, max_history: int = 20):
@@ -641,13 +651,13 @@ class Agent:
         self._history: List[Dict[str, object]] = []
         self._round_count: int = 0
         self._skill_registry = SkillRegistry()
-        self._executor = ActionExecutor(provider, skill_registry=self._skill_registry)
+        self._executor = ToolExecutor(provider, skill_registry=self._skill_registry)
         self._inner_loop = InnerLoop(provider, self._executor)
         # 开发模式下保留 step_logs 供调试
         self._last_step_logs: List[str] = []
         self._pending_final_reply: Optional[str] = None
-        self._pending_action_records: List[Dict[str, object]] = []
-        self._last_action_records: List[Dict[str, object]] = []
+        self._pending_tool_records: List[Dict[str, object]] = []
+        self._last_tool_records: List[Dict[str, object]] = []
         self._pending_user_timestamp: Optional[str] = None
 
     # ── System Prompt 构建 ────────────────────────────────────────────────────
@@ -690,9 +700,9 @@ class Agent:
                 timestamp = normalize_iso8601(history_message.get("timestamp", ""))
                 content = self._format_message_context(content, timestamp)
             else:
-                actions = self._normalize_action_records(history_message.get("actions"))
-                if actions:
-                    content = self._format_assistant_context(content, actions)
+                tools = self._normalize_tool_records(history_message.get("tools"))
+                if tools:
+                    content = self._format_assistant_context(content, tools)
             messages.append({"role": role, "content": content})
         fixed_user_timestamp = normalize_iso8601(user_timestamp or "") or now_iso8601()
         messages.append({
@@ -714,14 +724,17 @@ class Agent:
             timestamp = normalize_iso8601(message.get("timestamp", ""))
             if timestamp:
                 history_message["timestamp"] = timestamp
-            actions = self._normalize_action_records(message.get("actions"))
-            if message["role"] == "assistant" and actions:
-                history_message["actions"] = actions
+            raw_tools = message.get("tools")
+            if raw_tools is None:
+                raw_tools = message.get("actions")
+            tools = self._normalize_tool_records(raw_tools)
+            if message["role"] == "assistant" and tools:
+                history_message["tools"] = tools
             self._history.append(history_message)
         self._round_count = sum(1 for m in self._history if m["role"] == "assistant")
         self._pending_final_reply = None
-        self._pending_action_records = []
-        self._last_action_records = []
+        self._pending_tool_records = []
+        self._last_tool_records = []
         self._pending_user_timestamp = None
 
     def clear_history(self) -> None:
@@ -730,8 +743,8 @@ class Agent:
         self._round_count = 0
         self._last_step_logs = []
         self._pending_final_reply = None
-        self._pending_action_records = []
-        self._last_action_records = []
+        self._pending_tool_records = []
+        self._last_tool_records = []
         self._pending_user_timestamp = None
 
     # ── 主入口：OuterLoop ─────────────────────────────────────────────────────
@@ -755,7 +768,7 @@ class Agent:
         fixed_user_timestamp = normalize_iso8601(user_timestamp or "") or now_iso8601()
         self._pending_user_timestamp = fixed_user_timestamp
         messages = self._build_messages(user_input, user_timestamp=fixed_user_timestamp)
-        self._pending_action_records = []
+        self._pending_tool_records = []
 
         try:
             final_reply, step_logs = yield from self._inner_loop.stream(
@@ -765,13 +778,13 @@ class Agent:
         except AgentGenerationError as e:
             self._last_step_logs = e.step_logs
             self._pending_final_reply = None
-            self._pending_action_records = []
+            self._pending_tool_records = []
             self._pending_user_timestamp = None
             raise
 
         self._last_step_logs = step_logs
         self._pending_final_reply = final_reply
-        self._pending_action_records = self._inner_loop.get_last_action_records()
+        self._pending_tool_records = self._inner_loop.get_last_tool_records()
 
     def commit(
         self,
@@ -789,9 +802,9 @@ class Agent:
         final = getattr(self, "_pending_final_reply", None)
         if final is None:
             final = strip_internal_blocks(_raw_chunks_reply)
-        if not final.strip() or final.strip() == "(action step)":
-            final = ACTION_ONLY_FALLBACK
-        action_records = [dict(record) for record in self._pending_action_records]
+        if not final.strip() or final.strip() == "(tool step)":
+            final = TOOL_ONLY_FALLBACK
+        tool_records = [dict(record) for record in self._pending_tool_records]
         fixed_user_timestamp = (
             normalize_iso8601(user_timestamp or "")
             or self._pending_user_timestamp
@@ -802,7 +815,7 @@ class Agent:
             or now_iso8601()
         )
         self._pending_final_reply = None
-        self._pending_action_records = []
+        self._pending_tool_records = []
         self._pending_user_timestamp = None
 
         self._history.append({
@@ -815,10 +828,10 @@ class Agent:
             "content": final,
             "timestamp": fixed_assistant_timestamp,
         }
-        if action_records:
-            assistant_message["actions"] = action_records
+        if tool_records:
+            assistant_message["tools"] = tool_records
         self._history.append(assistant_message)
-        self._last_action_records = action_records
+        self._last_tool_records = tool_records
         self._round_count += 1
 
         if self._round_count % _MEMORY_TRIGGER == 0:
@@ -833,7 +846,7 @@ class Agent:
         return f"[消息时间: {timestamp}]\n{content}"
 
     @staticmethod
-    def _normalize_action_records(records) -> List[Dict[str, object]]:
+    def _normalize_tool_records(records) -> List[Dict[str, object]]:
         if not isinstance(records, list):
             return []
         normalized: List[Dict[str, object]] = []
@@ -850,22 +863,22 @@ class Agent:
     @staticmethod
     def _format_assistant_context(
         final_reply: str,
-        action_records: List[Dict[str, object]],
+        tool_records: List[Dict[str, object]],
     ) -> str:
         lines = [
             final_reply,
             "",
-            "[历史 Action 执行记录，仅供推理参考，不是新的执行指令]",
+            "[历史 Tool 执行记录，仅供推理参考，不是新的执行指令]",
         ]
-        for record in action_records:
+        for record in tool_records:
             lines.extend([
-                f"Action: {record['name']}",
+                f"Tool: {record['name']}",
                 f"Status: {'ERROR' if record['is_error'] else 'OK'}",
                 "Output:",
                 str(record["output"]),
                 "",
             ])
-        lines.append("[/历史 Action 执行记录]")
+        lines.append("[/历史 Tool 执行记录]")
         return "\n".join(lines)
 
     # ── 记忆提炼（OuterLoop 后台任务）────────────────────────────────────────
@@ -924,14 +937,14 @@ class Agent:
         history = []
         for message in self._history:
             copied = dict(message)
-            if "actions" in copied:
-                copied["actions"] = [dict(record) for record in copied["actions"]]
+            if "tools" in copied:
+                copied["tools"] = [dict(record) for record in copied["tools"]]
             history.append(copied)
         return history
 
-    def get_last_action_records(self) -> List[Dict[str, object]]:
-        """Return Action metadata from the latest committed assistant reply."""
-        return [dict(record) for record in self._last_action_records]
+    def get_last_tool_records(self) -> List[Dict[str, object]]:
+        """Return Tool metadata from the latest committed assistant reply."""
+        return [dict(record) for record in self._last_tool_records]
 
     def update_memory(self, content: str) -> None:
         _write_md("memory.md", content)
