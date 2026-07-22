@@ -30,3 +30,4 @@ env/
 .ruff_cache/
 .idea/
 .vscode/
+.worktrees/
