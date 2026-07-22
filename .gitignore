@@ -31,3 +31,4 @@ env/
 .idea/
 .vscode/
 .worktrees/
+.superpowers/
