@@ -80,6 +80,11 @@ _UNCLOSED_INTERNAL_OPEN_RE = re.compile(
     r"<(?:think|tool_code)>|<(?:tool|action)\s+name=['\"]\w+['\"]\s*>",
     re.IGNORECASE,
 )
+_TRUNCATED_INTERNAL_OPEN_RE = re.compile(
+    r"<(?:think|tool_code)\s*\Z|"
+    r"<(?:tool|action)\s+name\s*=\s*(['\"])\w*(?:\1)?\s*\Z",
+    re.IGNORECASE,
+)
 
 
 class AgentGenerationError(RuntimeError):
@@ -97,8 +102,14 @@ def strip_internal_blocks(text: str) -> str:
     without_tool_code = _TOOL_CODE_RE.sub("", without_tools)
     without_closed_blocks = _THINK_RE.sub("", without_tool_code)
     unclosed_open = _UNCLOSED_INTERNAL_OPEN_RE.search(without_closed_blocks)
-    if unclosed_open:
-        without_closed_blocks = without_closed_blocks[:unclosed_open.start()]
+    truncated_open = _TRUNCATED_INTERNAL_OPEN_RE.search(without_closed_blocks)
+    hidden_starts = [
+        match.start()
+        for match in (unclosed_open, truncated_open)
+        if match is not None
+    ]
+    if hidden_starts:
+        without_closed_blocks = without_closed_blocks[:min(hidden_starts)]
     return without_closed_blocks.strip()
 
 
@@ -228,6 +239,10 @@ class StreamDisplayFilter:
                 self._mode_close = "</tool>" if tool_open.group(1).lower() == "tool" else self.LEGACY_ACTION_CLOSE
                 continue
 
+            if final and _TRUNCATED_INTERNAL_OPEN_RE.fullmatch(self._buffer):
+                self._buffer = ""
+                break
+
             if self._could_be_internal_tag(lower) and not final:
                 break
 
@@ -333,8 +348,19 @@ class ToolResult:
         )
 
 
-# Deprecated legacy compatibility alias for one cycle; use ToolResult.
-ActionResult = ToolResult
+class ActionResult(ToolResult):
+    """Deprecated compatibility wrapper; use ToolResult."""
+
+    def __init__(self, action_name: str, output: str, is_error: bool = False):
+        super().__init__(action_name, output, is_error=is_error)
+
+    @property
+    def action_name(self) -> str:
+        return self.tool_name
+
+    @action_name.setter
+    def action_name(self, value: str) -> None:
+        self.tool_name = value
 
 
 class ToolExecutor:
@@ -503,8 +529,10 @@ class ToolExecutor:
         return ToolResult("skill_load", details)
 
 
-# Deprecated legacy compatibility alias for one cycle; use ToolExecutor.
-ActionExecutor = ToolExecutor
+class ActionExecutor(ToolExecutor):
+    """Deprecated compatibility wrapper; use ToolExecutor."""
+
+    ACTION_SPECS = ToolExecutor.TOOL_SPECS
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -636,6 +664,10 @@ class InnerLoop:
     def get_last_tool_records(self) -> List[Dict[str, object]]:
         """Return a copy of all Tool results produced in the latest run."""
         return [dict(record) for record in self._last_tool_records]
+
+    def get_last_action_records(self) -> List[Dict[str, object]]:
+        """Deprecated legacy compatibility delegate; use get_last_tool_records."""
+        return self.get_last_tool_records()
 
     @staticmethod
     def _build_tool_feedback(tool_context_parts: List[str]) -> str:

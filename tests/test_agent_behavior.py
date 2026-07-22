@@ -65,9 +65,36 @@ class AgentBehaviorTest(unittest.TestCase):
             ],
         )
 
-    def test_deprecated_legacy_module_aliases_delegate_to_tool_apis(self):
-        self.assertIs(agent_module.ActionResult, agent_module.ToolResult)
-        self.assertIs(agent_module.ActionExecutor, agent_module.ToolExecutor)
+    def test_deprecated_action_result_accepts_old_keyword_and_uses_tool_context(self):
+        result = agent_module.ActionResult(
+            action_name="search",
+            output="legacy result",
+            is_error=True,
+        )
+        self.assertIsInstance(result, agent_module.ToolResult)
+        self.assertEqual(result.action_name, "search")
+        self.assertEqual(result.tool_name, "search")
+        self.assertEqual(
+            result.to_context_str(),
+            "[Tool:search status=ERROR]\nlegacy result\n[/Tool:search]",
+        )
+
+    def test_deprecated_action_executor_exposes_old_specs_and_executes_tools(self):
+        self.assertIs(
+            agent_module.ActionExecutor.ACTION_SPECS,
+            agent_module.ToolExecutor.TOOL_SPECS,
+        )
+        executor = agent_module.ActionExecutor(
+            FakeProvider([]),
+            search_func=lambda query, max_results: f"found {query}",
+        )
+        self.assertEqual(executor.ACTION_SPECS, executor.TOOL_SPECS)
+        execution_result = executor.execute("search", '{"query":"legacy"}')
+        self.assertIsInstance(execution_result, agent_module.ToolResult)
+        self.assertEqual(execution_result.tool_name, "search")
+        self.assertEqual(execution_result.output, "found legacy")
+
+    def test_deprecated_extract_actions_delegates_to_extract_tools(self):
         text = '<action name="legacy_search">{"query":"old"}</action>'
         self.assertEqual(agent_module.extract_actions(text), extract_tools(text))
 
@@ -76,10 +103,17 @@ class AgentBehaviorTest(unittest.TestCase):
         agent._last_tool_records = [
             {"name": "search", "output": "result", "is_error": False}
         ]
+        agent._inner_loop._last_tool_records = [
+            {"name": "think", "output": "internal", "is_error": False}
+        ]
 
         self.assertEqual(
             agent.get_last_action_records(),
             agent.get_last_tool_records(),
+        )
+        self.assertEqual(
+            agent._inner_loop.get_last_action_records(),
+            agent._inner_loop.get_last_tool_records(),
         )
 
     def test_stream_filter_hides_tool_and_legacy_compatibility_blocks(self):
@@ -105,6 +139,47 @@ class AgentBehaviorTest(unittest.TestCase):
         self.assertEqual(display_filter.feed("tip>visible"), "<tooltip>visible")
         self.assertEqual(display_filter.feed("</tooltip>tail"), "</tooltip>tail")
         self.assertEqual(display_filter.close(), "")
+
+    def test_stream_and_persistence_keep_ordinary_tool_prefixed_markup_visible(self):
+        for text in ("<tooltip>visible</tooltip>", "<toolbox>visible</toolbox>"):
+            with self.subTest(text=text):
+                display_filter = StreamDisplayFilter()
+                displayed = display_filter.feed(text) + display_filter.close()
+
+                self.assertEqual(displayed, text)
+                self.assertEqual(agent_module.strip_internal_blocks(text), text)
+
+    def test_stream_filter_hides_truncated_internal_openings_at_eof(self):
+        openings = (
+            "<think",
+            "<tool_code",
+            '<tool name="search"',
+            '<action name="search"',
+        )
+
+        for opening in openings:
+            with self.subTest(opening=opening):
+                display_filter = StreamDisplayFilter()
+
+                self.assertEqual(display_filter.feed("visible" + opening), "visible")
+                self.assertEqual(display_filter.close(), "")
+
+    def test_strip_and_commit_hide_truncated_internal_openings_at_eof(self):
+        openings = (
+            "<think",
+            "<tool_code",
+            '<tool name="search"',
+            '<action name="search"',
+        )
+
+        for opening in openings:
+            with self.subTest(opening=opening):
+                raw_reply = "visible" + opening
+                agent = Agent(FakeProvider([]))
+
+                self.assertEqual(agent_module.strip_internal_blocks(raw_reply), "visible")
+                self.assertEqual(agent.commit("legacy input", raw_reply), "visible")
+                self.assertEqual(agent.get_history()[-1]["content"], "visible")
 
     def test_stream_and_commit_strip_unclosed_tool_blocks_to_fallback(self):
         cases = {
