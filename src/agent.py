@@ -32,7 +32,7 @@ Tool 格式（在 LLM 回复中内嵌）：
   - search     : 联网搜索（当 provider 不支持时降级到提示文字）
   - memory_add : 主动往 memory.md 追加一条记忆
   - think      : 纯推理步骤，结果不展示给用户（<think>...</think>）
-  - skill_load : 加载 Skill 的详细动作说明
+  - skill_load : 加载 Skill 的详细工具说明
 """
 
 import os
@@ -76,6 +76,10 @@ _LEGACY_ACTION_RE = re.compile(
 _TOOL_CODE_RE = re.compile(r"<tool_code>\s*(?P<body>.*?)\s*</tool_code>", re.DOTALL | re.IGNORECASE)
 # think 块正则（推理内容，不展示给用户）
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_UNCLOSED_INTERNAL_OPEN_RE = re.compile(
+    r"<(?:think|tool_code)>|<(?:tool|action)\s+name=['\"]\w+['\"]\s*>",
+    re.IGNORECASE,
+)
 
 
 class AgentGenerationError(RuntimeError):
@@ -91,19 +95,25 @@ def strip_internal_blocks(text: str) -> str:
     without_tools = _TOOL_RE.sub("", text)
     without_tools = _LEGACY_ACTION_RE.sub("", without_tools)
     without_tool_code = _TOOL_CODE_RE.sub("", without_tools)
-    return _THINK_RE.sub("", without_tool_code).strip()
+    without_closed_blocks = _THINK_RE.sub("", without_tool_code)
+    unclosed_open = _UNCLOSED_INTERNAL_OPEN_RE.search(without_closed_blocks)
+    if unclosed_open:
+        without_closed_blocks = without_closed_blocks[:unclosed_open.start()]
+    return without_closed_blocks.strip()
 
 
 def extract_tools(text: str) -> List[Dict[str, str]]:
     """Extract Tool tags and legacy Action tags at the input boundary."""
-    tools = [
-        {"name": name, "body": body}
-        for pattern in (_TOOL_RE, _LEGACY_ACTION_RE)
-        for name, body in pattern.findall(text)
-    ]
-    for tool_code in _TOOL_CODE_RE.findall(text):
+    matched_tools: List[Tuple[int, Dict[str, str]]] = []
+    for pattern in (_TOOL_RE, _LEGACY_ACTION_RE):
+        for match in pattern.finditer(text):
+            matched_tools.append((match.start(), {
+                "name": match.group("name"),
+                "body": match.group("body"),
+            }))
+    for match in _TOOL_CODE_RE.finditer(text):
         try:
-            calls = json.loads(tool_code)
+            calls = json.loads(match.group("body"))
         except json.JSONDecodeError:
             continue
         if isinstance(calls, dict):
@@ -121,8 +131,14 @@ def extract_tools(text: str) -> List[Dict[str, str]]:
                 body = arguments
             else:
                 body = json.dumps(arguments, ensure_ascii=False)
-            tools.append({"name": str(name), "body": body})
-    return tools
+            matched_tools.append((match.start(), {"name": str(name), "body": body}))
+    matched_tools.sort(key=lambda item: item[0])
+    return [tool for _, tool in matched_tools]
+
+
+def extract_actions(text: str) -> List[Dict[str, str]]:
+    """Deprecated legacy compatibility delegate; use extract_tools instead."""
+    return extract_tools(text)
 
 
 class StreamDisplayFilter:
@@ -229,15 +245,15 @@ class StreamDisplayFilter:
 
     @staticmethod
     def _could_be_internal_tag(text: str) -> bool:
-        return (
-            StreamDisplayFilter.THINK_OPEN.startswith(text)
-            or "<tool".startswith(text)
-            or text.startswith("<tool")
-            or "<action".startswith(text)
-            or text.startswith("<action")
-            or StreamDisplayFilter.TOOL_CODE_OPEN.startswith(text)
-            or text.startswith("<tool_code")
+        partial_open_tags = (
+            StreamDisplayFilter.THINK_OPEN,
+            StreamDisplayFilter.TOOL_CODE_OPEN,
+            "<tool",
+            "<action",
         )
+        if any(tag.startswith(text) for tag in partial_open_tags):
+            return True
+        return bool(re.match(r"<(?:tool|action)\s[\s\S]*\Z", text))
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -317,6 +333,10 @@ class ToolResult:
         )
 
 
+# Deprecated legacy compatibility alias for one cycle; use ToolResult.
+ActionResult = ToolResult
+
+
 class ToolExecutor:
     """
     内置 Tool 执行器。
@@ -346,7 +366,7 @@ class ToolExecutor:
         },
         {
             "name": "skill_load",
-            "description": "加载 Skill 详细动作说明。加载后按照说明继续调用具体 Tool。",
+            "description": "加载 Skill 的详细工具说明。加载后按照说明继续调用具体 Tool。",
             "params": '{"skill": "skill_name"}',
         },
     )
@@ -475,12 +495,16 @@ class ToolExecutor:
         return ToolResult("think", f"[推理]\n{thought}")
 
     def _exec_skill_load(self, params: dict) -> ToolResult:
-        """加载某个 Skill 的详细动作说明，供后续 step 使用。"""
+        """加载某个 Skill 的详细工具说明，供后续 step 使用。"""
         skill_name = (params.get("skill") or params.get("name") or "").strip()
         if not skill_name:
             return ToolResult("skill_load", "缺少 skill 参数", is_error=True)
         details = self.skill_registry.load_details(skill_name)
         return ToolResult("skill_load", details)
+
+
+# Deprecated legacy compatibility alias for one cycle; use ToolExecutor.
+ActionExecutor = ToolExecutor
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -946,6 +970,10 @@ class Agent:
     def get_last_tool_records(self) -> List[Dict[str, object]]:
         """Return Tool metadata from the latest committed assistant reply."""
         return [dict(record) for record in self._last_tool_records]
+
+    def get_last_action_records(self) -> List[Dict[str, object]]:
+        """Deprecated legacy compatibility delegate; use get_last_tool_records."""
+        return self.get_last_tool_records()
 
     def update_memory(self, content: str) -> None:
         _write_md("memory.md", content)

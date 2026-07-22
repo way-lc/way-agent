@@ -7,6 +7,7 @@ from path_setup import ensure_src_path
 
 ensure_src_path()
 
+import agent as agent_module
 from agent import (
     ToolExecutor,
     Agent,
@@ -42,6 +43,45 @@ class AgentBehaviorTest(unittest.TestCase):
         )
         self.assertEqual([call["name"] for call in calls], ["search", "search"])
 
+    def test_extract_tools_preserves_mixed_protocol_source_order(self):
+        calls = extract_tools(
+            '<tool name="tool_first">{}</tool>'
+            '<action name="legacy_second">{}</action>'
+            '<tool_code>['
+            '{"name":"code_third","arguments":{"index":3}},'
+            '{"name":"code_fourth","arguments":{"index":4}}'
+            ']</tool_code>'
+            '<tool name="tool_fifth">{}</tool>'
+        )
+
+        self.assertEqual(
+            [call["name"] for call in calls],
+            [
+                "tool_first",
+                "legacy_second",
+                "code_third",
+                "code_fourth",
+                "tool_fifth",
+            ],
+        )
+
+    def test_deprecated_legacy_module_aliases_delegate_to_tool_apis(self):
+        self.assertIs(agent_module.ActionResult, agent_module.ToolResult)
+        self.assertIs(agent_module.ActionExecutor, agent_module.ToolExecutor)
+        text = '<action name="legacy_search">{"query":"old"}</action>'
+        self.assertEqual(agent_module.extract_actions(text), extract_tools(text))
+
+    def test_deprecated_get_last_action_records_delegates_to_tool_records(self):
+        agent = Agent(FakeProvider([["ok"]]))
+        agent._last_tool_records = [
+            {"name": "search", "output": "result", "is_error": False}
+        ]
+
+        self.assertEqual(
+            agent.get_last_action_records(),
+            agent.get_last_tool_records(),
+        )
+
     def test_stream_filter_hides_tool_and_legacy_compatibility_blocks(self):
         display_filter = StreamDisplayFilter()
         chunks = [
@@ -57,6 +97,44 @@ class AgentBehaviorTest(unittest.TestCase):
         displayed += display_filter.close()
 
         self.assertEqual(displayed, "visiblebetweenafterdone")
+
+    def test_stream_filter_releases_tooltip_once_it_is_not_a_tool_tag(self):
+        display_filter = StreamDisplayFilter()
+
+        self.assertEqual(display_filter.feed("<tool"), "")
+        self.assertEqual(display_filter.feed("tip>visible"), "<tooltip>visible")
+        self.assertEqual(display_filter.feed("</tooltip>tail"), "</tooltip>tail")
+        self.assertEqual(display_filter.close(), "")
+
+    def test_stream_and_commit_strip_unclosed_tool_blocks_to_fallback(self):
+        cases = {
+            "tool": ["<to", 'ol name="search">secret'],
+            "legacy_action": ["<act", 'ion name="search">secret'],
+            "tool_code": ["<tool_co", 'de>[{"name":"search"}]'],
+        }
+
+        for block_type, chunks in cases.items():
+            with self.subTest(block_type=block_type):
+                agent = Agent(FakeProvider([chunks]))
+
+                displayed = "".join(agent.stream_chat("run internal block"))
+                final = agent.commit("run internal block", displayed)
+
+                self.assertEqual(displayed, "")
+                self.assertEqual(final, agent_module.TOOL_ONLY_FALLBACK)
+                self.assertEqual(agent.get_history()[-1]["content"], final)
+                self.assertNotIn("<", final)
+
+    def test_stream_and_commit_strip_unclosed_think_block_to_fallback(self):
+        agent = Agent(FakeProvider([["<thi", "nk>secret"]]))
+
+        displayed = "".join(agent.stream_chat("think internally"))
+        final = agent.commit("think internally", displayed)
+
+        self.assertEqual(displayed, "")
+        self.assertEqual(final, agent_module.TOOL_ONLY_FALLBACK)
+        self.assertEqual(agent.get_history()[-1]["content"], final)
+        self.assertNotIn("<think>", final)
 
     def test_system_prompt_advertises_only_tool_protocol(self):
         prompt = Agent(FakeProvider([["ok"]]))._build_system_prompt()
@@ -366,6 +444,8 @@ class AgentBehaviorTest(unittest.TestCase):
         self.assertIn("推理执行可用 Tools 列表", prompt)
         self.assertIn("shell_exec", prompt)
         self.assertIn("支持 JSON 参数或纯命令行文本", prompt)
+        self.assertIn("加载 Skill 的详细工具说明", prompt)
+        self.assertNotIn("详细动作说明", prompt)
         self.assertEqual(prompt.count("# Tool 使用说明"), 1)
 
     def test_skill_load_result_is_injected_into_followup_step(self):

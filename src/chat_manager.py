@@ -101,7 +101,9 @@ class ChatManager:
         model: str = None,
         tools: Optional[List[dict]] = None,
         timestamp: str = None,
+        actions: Optional[List[dict]] = None,
     ) -> None:
+        """Add a message; ``actions`` is deprecated legacy input compatibility."""
         if not self.current_conversation_id:
             self.create_conversation()
         conversation = self.conversations[self.current_conversation_id]
@@ -112,6 +114,9 @@ class ChatManager:
         }
         if model:
             entry["model"] = model
+        if tools is None:
+            # Deprecated legacy compatibility fallback; persist only as tools.
+            tools = actions
         if role == "assistant" and tools:
             entry["tools"] = [dict(tool) for tool in tools]
         conversation["messages"].append(entry)

@@ -76,6 +76,46 @@ class ChatManagerTest(unittest.TestCase):
             self.assertEqual(message["tools"], tools)
             self.assertNotIn("actions", message)
 
+    def test_legacy_actions_keyword_is_normalized_to_tools_metadata(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manager = ChatManager(conversation_dir=tmpdir)
+            manager.create_conversation()
+            legacy_actions = [
+                {"name": "search", "output": "legacy", "is_error": False}
+            ]
+
+            manager.add_message(
+                "assistant",
+                "legacy caller",
+                model="fake",
+                actions=legacy_actions,
+            )
+
+            loaded = ChatManager(conversation_dir=tmpdir)
+            message = loaded.get_conversation_list()[0]["messages"][0]
+            self.assertEqual(message["tools"], legacy_actions)
+            self.assertNotIn("actions", message)
+
+    def test_tools_keyword_takes_precedence_over_legacy_actions_keyword(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manager = ChatManager(conversation_dir=tmpdir)
+            manager.create_conversation()
+            tools = [{"name": "search", "output": "new", "is_error": False}]
+            legacy_actions = [
+                {"name": "search", "output": "legacy", "is_error": False}
+            ]
+
+            manager.add_message(
+                "assistant",
+                "new caller",
+                tools=tools,
+                actions=legacy_actions,
+            )
+
+            message = manager.get_messages()[0]
+            self.assertEqual(message["tools"], tools)
+            self.assertNotIn("actions", message)
+
 
 if __name__ == "__main__":
     unittest.main()
