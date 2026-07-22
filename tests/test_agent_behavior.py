@@ -18,6 +18,32 @@ from agent import (
 from llm_provider import LLMProvider
 
 
+def _opening_prefixes(opening, tag_name):
+    return tuple(
+        opening[:end]
+        for end in range(len(f"<{tag_name}"), len(opening) + 1)
+    )
+
+
+_NAMED_INTERNAL_OPENING_PREFIXES = tuple(dict.fromkeys(
+    prefix
+    for tag_name in ("tool", "action")
+    for opening in (
+        f'<{tag_name} name="search">',
+        f'<{tag_name} name= "search">',
+        f'<{tag_name} name = "search" >',
+    )
+    for prefix in _opening_prefixes(opening, tag_name)
+))
+
+_INTERNAL_OPENINGS_AT_EOF = (
+    "<think",
+    "<think>",
+    "<tool_code",
+    "<tool_code>",
+) + _NAMED_INTERNAL_OPENING_PREFIXES
+
+
 class FakeProvider(LLMProvider):
     def __init__(self, responses):
         self.responses = list(responses)
@@ -79,20 +105,35 @@ class AgentBehaviorTest(unittest.TestCase):
             "[Tool:search status=ERROR]\nlegacy result\n[/Tool:search]",
         )
 
-    def test_deprecated_action_executor_exposes_old_specs_and_executes_tools(self):
+    def test_deprecated_action_executor_returns_action_result_with_tool_semantics(self):
         self.assertIs(
             agent_module.ActionExecutor.ACTION_SPECS,
             agent_module.ToolExecutor.TOOL_SPECS,
         )
-        executor = agent_module.ActionExecutor(
-            FakeProvider([]),
-            search_func=lambda query, max_results: f"found {query}",
-        )
-        self.assertEqual(executor.ACTION_SPECS, executor.TOOL_SPECS)
-        execution_result = executor.execute("search", '{"query":"legacy"}')
-        self.assertIsInstance(execution_result, agent_module.ToolResult)
-        self.assertEqual(execution_result.tool_name, "search")
-        self.assertEqual(execution_result.output, "found legacy")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            executor = agent_module.ActionExecutor(
+                FakeProvider([]),
+                search_func=lambda query, max_results: f"found {query}",
+                logs_dir=tmpdir,
+            )
+            self.assertEqual(executor.ACTION_SPECS, executor.TOOL_SPECS)
+
+            execution_result = executor.execute("search", '{"query":"legacy"}')
+
+            self.assertIsInstance(execution_result, agent_module.ActionResult)
+            self.assertEqual(execution_result.action_name, "search")
+            self.assertEqual(execution_result.tool_name, "search")
+            self.assertEqual(execution_result.output, "found legacy")
+            self.assertEqual(
+                execution_result.to_context_str(),
+                "[Tool:search status=OK]\nfound legacy\n[/Tool:search]",
+            )
+            with open(os.path.join(tmpdir, "agent.log"), encoding="utf-8") as log_file:
+                log_text = log_file.read()
+            self.assertIn("Tool executed: search status=SUCCESS", log_text)
+            self.assertIn("[Tool:search status=OK]", log_text)
+            self.assertNotIn("Action executed", log_text)
+            self.assertNotIn("[Action:", log_text)
 
     def test_deprecated_extract_actions_delegates_to_extract_tools(self):
         text = '<action name="legacy_search">{"query":"old"}</action>'
@@ -150,14 +191,7 @@ class AgentBehaviorTest(unittest.TestCase):
                 self.assertEqual(agent_module.strip_internal_blocks(text), text)
 
     def test_stream_filter_hides_truncated_internal_openings_at_eof(self):
-        openings = (
-            "<think",
-            "<tool_code",
-            '<tool name="search"',
-            '<action name="search"',
-        )
-
-        for opening in openings:
+        for opening in _INTERNAL_OPENINGS_AT_EOF:
             with self.subTest(opening=opening):
                 display_filter = StreamDisplayFilter()
 
@@ -165,14 +199,7 @@ class AgentBehaviorTest(unittest.TestCase):
                 self.assertEqual(display_filter.close(), "")
 
     def test_strip_and_commit_hide_truncated_internal_openings_at_eof(self):
-        openings = (
-            "<think",
-            "<tool_code",
-            '<tool name="search"',
-            '<action name="search"',
-        )
-
-        for opening in openings:
+        for opening in _INTERNAL_OPENINGS_AT_EOF:
             with self.subTest(opening=opening):
                 raw_reply = "visible" + opening
                 agent = Agent(FakeProvider([]))

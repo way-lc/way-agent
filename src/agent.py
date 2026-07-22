@@ -66,25 +66,120 @@ _SUMMARY_WINDOW = 20         # 提炼时取最近多少条消息
 TOOL_ONLY_FALLBACK = "工具调用已执行，但模型没有生成最终回答。请换个问法或稍后重试。"
 
 _TOOL_RE = re.compile(
-    r"<tool\s+name=['\"](?P<name>\w+)['\"]>\s*(?P<body>.*?)\s*</tool>",
+    r"<tool\s+name\s*=\s*['\"](?P<name>\w+)['\"]\s*>\s*(?P<body>.*?)\s*</tool>",
     re.DOTALL | re.IGNORECASE,
 )
 _LEGACY_ACTION_RE = re.compile(
-    r"<action\s+name=['\"](?P<name>\w+)['\"]>\s*(?P<body>.*?)\s*</action>",
+    r"<action\s+name\s*=\s*['\"](?P<name>\w+)['\"]\s*>\s*(?P<body>.*?)\s*</action>",
     re.DOTALL | re.IGNORECASE,
 )
 _TOOL_CODE_RE = re.compile(r"<tool_code>\s*(?P<body>.*?)\s*</tool_code>", re.DOTALL | re.IGNORECASE)
 # think 块正则（推理内容，不展示给用户）
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
-_UNCLOSED_INTERNAL_OPEN_RE = re.compile(
-    r"<(?:think|tool_code)>|<(?:tool|action)\s+name=['\"]\w+['\"]\s*>",
-    re.IGNORECASE,
-)
-_TRUNCATED_INTERNAL_OPEN_RE = re.compile(
-    r"<(?:think|tool_code)\s*\Z|"
-    r"<(?:tool|action)\s+name\s*=\s*(['\"])\w*(?:\1)?\s*\Z",
-    re.IGNORECASE,
-)
+
+_OPENING_INVALID = 0
+_OPENING_POSSIBLE = 1
+_OPENING_INCOMPLETE = 2
+_OPENING_COMPLETE = 3
+
+
+def _classify_internal_opening(text: str) -> Tuple[int, int, str]:
+    """Classify text from ``<`` against the internal opening-tag grammar."""
+    lower = text.lower()
+    matches: List[Tuple[int, int, str]] = []
+
+    simple_tags = (
+        ("<think>", "</think>", "<think"),
+        ("<tool_code>", "</tool_code>", "<tool"),
+    )
+    for opening, closing, meaningful_prefix in simple_tags:
+        if lower.startswith(opening):
+            matches.append((_OPENING_COMPLETE, len(opening), closing))
+        elif opening.startswith(lower):
+            state = (
+                _OPENING_INCOMPLETE
+                if lower.startswith(meaningful_prefix)
+                else _OPENING_POSSIBLE
+            )
+            matches.append((state, 0, closing))
+
+    for tag_name in ("tool", "action"):
+        tag_start = f"<{tag_name}"
+        if len(lower) < len(tag_start) and tag_start.startswith(lower):
+            matches.append((_OPENING_POSSIBLE, 0, f"</{tag_name}>"))
+            continue
+        if not lower.startswith(tag_start):
+            continue
+
+        closing = f"</{tag_name}>"
+        index = len(tag_start)
+        if index == len(text):
+            matches.append((_OPENING_INCOMPLETE, 0, closing))
+            continue
+        if not text[index].isspace():
+            continue
+        while index < len(text) and text[index].isspace():
+            index += 1
+        if index == len(text):
+            matches.append((_OPENING_INCOMPLETE, 0, closing))
+            continue
+
+        remaining = lower[index:]
+        if "name".startswith(remaining):
+            matches.append((_OPENING_INCOMPLETE, 0, closing))
+            continue
+        if not remaining.startswith("name"):
+            continue
+        index += len("name")
+
+        while index < len(text) and text[index].isspace():
+            index += 1
+        if index == len(text):
+            matches.append((_OPENING_INCOMPLETE, 0, closing))
+            continue
+        if text[index] != "=":
+            continue
+        index += 1
+
+        while index < len(text) and text[index].isspace():
+            index += 1
+        if index == len(text):
+            matches.append((_OPENING_INCOMPLETE, 0, closing))
+            continue
+        if text[index] not in ("'", '"'):
+            continue
+        quote = text[index]
+        index += 1
+
+        name_start = index
+        while index < len(text) and (text[index].isalnum() or text[index] == "_"):
+            index += 1
+        if index == len(text):
+            matches.append((_OPENING_INCOMPLETE, 0, closing))
+            continue
+        if index == name_start or text[index] != quote:
+            continue
+        index += 1
+
+        while index < len(text) and text[index].isspace():
+            index += 1
+        if index == len(text):
+            matches.append((_OPENING_INCOMPLETE, 0, closing))
+            continue
+        if text[index] == ">":
+            matches.append((_OPENING_COMPLETE, index + 1, closing))
+
+    return max(matches, default=(_OPENING_INVALID, 0, ""), key=lambda match: match[0])
+
+
+def _find_unclosed_internal_opening(text: str) -> Optional[int]:
+    start = text.find("<")
+    while start >= 0:
+        state, _, _ = _classify_internal_opening(text[start:])
+        if state in (_OPENING_INCOMPLETE, _OPENING_COMPLETE):
+            return start
+        start = text.find("<", start + 1)
+    return None
 
 
 class AgentGenerationError(RuntimeError):
@@ -101,15 +196,9 @@ def strip_internal_blocks(text: str) -> str:
     without_tools = _LEGACY_ACTION_RE.sub("", without_tools)
     without_tool_code = _TOOL_CODE_RE.sub("", without_tools)
     without_closed_blocks = _THINK_RE.sub("", without_tool_code)
-    unclosed_open = _UNCLOSED_INTERNAL_OPEN_RE.search(without_closed_blocks)
-    truncated_open = _TRUNCATED_INTERNAL_OPEN_RE.search(without_closed_blocks)
-    hidden_starts = [
-        match.start()
-        for match in (unclosed_open, truncated_open)
-        if match is not None
-    ]
-    if hidden_starts:
-        without_closed_blocks = without_closed_blocks[:min(hidden_starts)]
+    hidden_start = _find_unclosed_internal_opening(without_closed_blocks)
+    if hidden_start is not None:
+        without_closed_blocks = without_closed_blocks[:hidden_start]
     return without_closed_blocks.strip()
 
 
@@ -221,29 +310,23 @@ class StreamDisplayFilter:
                 self._buffer = self._buffer[tag_start:]
                 continue
 
-            lower = self._buffer.lower()
-            if lower.startswith(self.THINK_OPEN):
-                self._buffer = self._buffer[len(self.THINK_OPEN):]
-                self._mode = "think"
+            opening_state, opening_end, closing = _classify_internal_opening(self._buffer)
+            if opening_state == _OPENING_COMPLETE:
+                self._buffer = self._buffer[opening_end:]
+                if closing == self.THINK_CLOSE:
+                    self._mode = "think"
+                elif closing == self.TOOL_CODE_CLOSE:
+                    self._mode = "tool_code"
+                else:
+                    self._mode = "tool"
+                    self._mode_close = closing
                 continue
 
-            if lower.startswith(self.TOOL_CODE_OPEN):
-                self._buffer = self._buffer[len(self.TOOL_CODE_OPEN):]
-                self._mode = "tool_code"
-                continue
-
-            tool_open = re.match(r"<(tool|action)\s+name=['\"]\w+['\"]\s*>", self._buffer, re.IGNORECASE)
-            if tool_open:
-                self._buffer = self._buffer[tool_open.end():]
-                self._mode = "tool"
-                self._mode_close = "</tool>" if tool_open.group(1).lower() == "tool" else self.LEGACY_ACTION_CLOSE
-                continue
-
-            if final and _TRUNCATED_INTERNAL_OPEN_RE.fullmatch(self._buffer):
+            if final and opening_state == _OPENING_INCOMPLETE:
                 self._buffer = ""
                 break
 
-            if self._could_be_internal_tag(lower) and not final:
+            if opening_state in (_OPENING_POSSIBLE, _OPENING_INCOMPLETE) and not final:
                 break
 
             out.append(self._buffer[0])
@@ -257,19 +340,6 @@ class StreamDisplayFilter:
             return
         keep = len(close_tag) - 1
         self._buffer = self._buffer[-keep:] if len(self._buffer) > keep else self._buffer
-
-    @staticmethod
-    def _could_be_internal_tag(text: str) -> bool:
-        partial_open_tags = (
-            StreamDisplayFilter.THINK_OPEN,
-            StreamDisplayFilter.TOOL_CODE_OPEN,
-            "<tool",
-            "<action",
-        )
-        if any(tag.startswith(text) for tag in partial_open_tags):
-            return True
-        return bool(re.match(r"<(?:tool|action)\s[\s\S]*\Z", text))
-
 
 # ══════════════════════════════════════════════════════════════════════════════
 # md 文件路径管理
@@ -533,6 +603,14 @@ class ActionExecutor(ToolExecutor):
     """Deprecated compatibility wrapper; use ToolExecutor."""
 
     ACTION_SPECS = ToolExecutor.TOOL_SPECS
+
+    def execute(self, name: str, body: str) -> ActionResult:
+        result = super().execute(name, body)
+        return ActionResult(
+            action_name=result.tool_name,
+            output=result.output,
+            is_error=result.is_error,
+        )
 
 
 # ══════════════════════════════════════════════════════════════════════════════
