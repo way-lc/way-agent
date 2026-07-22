@@ -62,18 +62,19 @@ class ChatManagerTest(unittest.TestCase):
 
             self.assertEqual(loaded.get_conversation_list()[0]["messages"][0]["content"], "你好，Way")
 
-    def test_saves_assistant_action_records_as_hidden_metadata(self):
+    def test_saves_assistant_tool_records_as_hidden_metadata(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             manager = ChatManager(conversation_dir=tmpdir)
             manager.create_conversation()
-            actions = [{"name": "search", "output": "搜索结果", "is_error": False}]
+            tools = [{"name": "search", "output": "搜索结果", "is_error": False}]
 
-            manager.add_message("assistant", "最终回复", model="fake", actions=actions)
+            manager.add_message("assistant", "最终回复", model="fake", tools=tools)
 
             loaded = ChatManager(conversation_dir=tmpdir)
             message = loaded.get_conversation_list()[0]["messages"][0]
             self.assertEqual(message["content"], "最终回复")
-            self.assertEqual(message["actions"], actions)
+            self.assertEqual(message["tools"], tools)
+            self.assertNotIn("actions", message)
 
 
 if __name__ == "__main__":

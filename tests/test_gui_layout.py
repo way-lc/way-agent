@@ -104,8 +104,8 @@ class GuiLayoutTest(unittest.TestCase):
         window._on_step_event("Step 1/10 — 正在推理…")
         self.assertIn("Step 1/10", window.assistant_bubble.get_content())
 
-        window._on_step_event("Step 1/10 — 正在执行 Action: search")
-        self.assertIn("Action: search", window.assistant_bubble.get_content())
+        window._on_step_event("Step 1/10 — 正在执行 Tool: search")
+        self.assertIn("Tool: search", window.assistant_bubble.get_content())
         self.assertNotIn("正在推理", window.assistant_bubble.get_content())
 
         window._on_chunk("最终回复")
@@ -116,17 +116,17 @@ class GuiLayoutTest(unittest.TestCase):
         window._on_step_event("Step 2/10 — 不应覆盖")
         self.assertEqual(window.assistant_bubble.get_content(), "最终回复")
 
-    def test_finished_reply_persists_actions_without_showing_them_in_bubble(self):
+    def test_finished_reply_persists_tools_without_showing_them_in_bubble(self):
         with patch("gui_main.ProviderFactory.create", return_value=FakeProvider()):
             window = ChatWindow()
         window._last_user_input = "查天气"
         window._last_user_timestamp = "2026-07-22T10:15:30+08:00"
         window.assistant_bubble = window._add_bubble("assistant", "处理中")
-        actions = [{"name": "search", "output": "隐藏的搜索结果", "is_error": False}]
+        tools = [{"name": "search", "output": "隐藏的搜索结果", "is_error": False}]
 
         with patch("gui_main.now_iso8601", return_value="2026-07-22T10:15:35+08:00"), \
              patch.object(window.agent, "commit", return_value="最终回复") as commit, \
-             patch.object(window.agent, "get_last_action_records", return_value=actions), \
+             patch.object(window.agent, "get_last_tool_records", return_value=tools), \
              patch.object(window.chat_manager, "add_message") as add_message, \
              patch.object(window, "_load_conversations"):
             window._on_finished("最终回复")
@@ -141,7 +141,7 @@ class GuiLayoutTest(unittest.TestCase):
         assistant_call = add_message.call_args_list[1]
         self.assertEqual(user_call.kwargs["timestamp"], "2026-07-22T10:15:30+08:00")
         self.assertEqual(assistant_call.args[:2], ("assistant", "最终回复"))
-        self.assertEqual(assistant_call.kwargs["actions"], actions)
+        self.assertEqual(assistant_call.kwargs["tools"], tools)
         self.assertEqual(
             assistant_call.kwargs["timestamp"],
             "2026-07-22T10:15:35+08:00",
@@ -185,7 +185,7 @@ class GuiLayoutTest(unittest.TestCase):
                         "role": "assistant",
                         "content": "上一轮回答",
                         "timestamp": "2026-07-21T09:00:05+08:00",
-                        "actions": [
+                        "tools": [
                             {"name": "search", "output": "隐藏的搜索结果", "is_error": False}
                         ],
                     },
@@ -207,7 +207,7 @@ class GuiLayoutTest(unittest.TestCase):
         self.assertEqual(history[0]["content"], "上一轮问题")
         self.assertEqual(history[1]["content"], "上一轮回答")
         self.assertEqual(history[1]["timestamp"], "2026-07-21T09:00:05+08:00")
-        self.assertEqual(history[1]["actions"][0]["name"], "search")
+        self.assertEqual(history[1]["tools"][0]["name"], "search")
 
         bubbles = [
             window.chat_layout.itemAt(i).widget()

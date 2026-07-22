@@ -704,7 +704,7 @@ class ChatWindow(QMainWindow):
             "assistant",
             final_reply,
             model=self.agent.provider_name,
-            actions=self.agent.get_last_action_records(),
+            tools=self.agent.get_last_tool_records(),
             timestamp=assistant_timestamp,
         )
 

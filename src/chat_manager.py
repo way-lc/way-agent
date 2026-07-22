@@ -99,7 +99,7 @@ class ChatManager:
         role: str,
         content: str,
         model: str = None,
-        actions: Optional[List[dict]] = None,
+        tools: Optional[List[dict]] = None,
         timestamp: str = None,
     ) -> None:
         if not self.current_conversation_id:
@@ -112,8 +112,8 @@ class ChatManager:
         }
         if model:
             entry["model"] = model
-        if role == "assistant" and actions:
-            entry["actions"] = [dict(action) for action in actions]
+        if role == "assistant" and tools:
+            entry["tools"] = [dict(tool) for tool in tools]
         conversation["messages"].append(entry)
         conversation["updated_at"] = now_iso8601()
 
