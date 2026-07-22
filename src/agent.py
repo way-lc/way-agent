@@ -726,6 +726,7 @@ class Agent:
                 history_message["timestamp"] = timestamp
             raw_tools = message.get("tools")
             if raw_tools is None:
+                # Legacy conversation compatibility.
                 raw_tools = message.get("actions")
             tools = self._normalize_tool_records(raw_tools)
             if message["role"] == "assistant" and tools:
