@@ -51,7 +51,7 @@ from llm_provider import (
     get_user_data_dir,
 )
 from baidu_search_tool import baidu_search
-from date_context_tool import build_date_context
+from date_context_tool import normalize_iso8601, now_iso8601
 from shell_exec_tool import shell_exec
 from skill_registry import SkillRegistry
 
@@ -635,10 +635,9 @@ class Agent:
       - 无 Action 时退出，返回最终回复
     """
 
-    def __init__(self, provider: LLMProvider, max_history: int = 20, date_context_func=build_date_context):
+    def __init__(self, provider: LLMProvider, max_history: int = 20):
         self.provider = provider
         self.max_history = max_history
-        self.date_context_func = date_context_func
         self._history: List[Dict[str, object]] = []
         self._round_count: int = 0
         self._skill_registry = SkillRegistry()
@@ -649,15 +648,12 @@ class Agent:
         self._pending_final_reply: Optional[str] = None
         self._pending_action_records: List[Dict[str, object]] = []
         self._last_action_records: List[Dict[str, object]] = []
+        self._pending_user_timestamp: Optional[str] = None
 
     # ── System Prompt 构建 ────────────────────────────────────────────────────
 
     def _build_system_prompt(self) -> str:
         parts = []
-        date_context = self.date_context_func() if self.date_context_func else ""
-        if date_context:
-            parts.append(date_context)
-
         agent_text = _read_md("agent.md")
         if agent_text:
             parts.append(f"# 角色设定\n{agent_text}")
@@ -680,18 +676,29 @@ class Agent:
 
     # ── 历史管理（OuterLoop 维护）────────────────────────────────────────────
 
-    def _build_messages(self, user_input: str) -> List[Dict[str, str]]:
+    def _build_messages(
+        self,
+        user_input: str,
+        user_timestamp: Optional[str] = None,
+    ) -> List[Dict[str, str]]:
         messages = [{"role": "system", "content": self._build_system_prompt()}]
         recent = self._history[-(self.max_history * 2):]
         for history_message in recent:
             role = str(history_message["role"])
             content = str(history_message["content"])
-            if role == "assistant":
+            if role == "user":
+                timestamp = normalize_iso8601(history_message.get("timestamp", ""))
+                content = self._format_message_context(content, timestamp)
+            else:
                 actions = self._normalize_action_records(history_message.get("actions"))
                 if actions:
                     content = self._format_assistant_context(content, actions)
             messages.append({"role": role, "content": content})
-        messages.append({"role": "user", "content": user_input})
+        fixed_user_timestamp = normalize_iso8601(user_timestamp or "") or now_iso8601()
+        messages.append({
+            "role": "user",
+            "content": self._format_message_context(user_input, fixed_user_timestamp),
+        })
         return messages
 
     def set_history(self, messages: List[Dict[str, object]]) -> None:
@@ -704,6 +711,9 @@ class Agent:
                 "role": message["role"],
                 "content": message.get("content", ""),
             }
+            timestamp = normalize_iso8601(message.get("timestamp", ""))
+            if timestamp:
+                history_message["timestamp"] = timestamp
             actions = self._normalize_action_records(message.get("actions"))
             if message["role"] == "assistant" and actions:
                 history_message["actions"] = actions
@@ -712,6 +722,7 @@ class Agent:
         self._pending_final_reply = None
         self._pending_action_records = []
         self._last_action_records = []
+        self._pending_user_timestamp = None
 
     def clear_history(self) -> None:
         """新建对话时重置。"""
@@ -721,6 +732,7 @@ class Agent:
         self._pending_final_reply = None
         self._pending_action_records = []
         self._last_action_records = []
+        self._pending_user_timestamp = None
 
     # ── 主入口：OuterLoop ─────────────────────────────────────────────────────
 
@@ -728,6 +740,7 @@ class Agent:
         self,
         user_input: str,
         on_step_event: callable = None,
+        user_timestamp: Optional[str] = None,
     ) -> Generator[str, None, None]:
         """
         OuterLoop 主入口，供 GUI AgentWorker 调用。
@@ -739,7 +752,9 @@ class Agent:
 
         on_step_event: 可选回调 fn(str)，用于状态栏显示当前 step 信息。
         """
-        messages = self._build_messages(user_input)
+        fixed_user_timestamp = normalize_iso8601(user_timestamp or "") or now_iso8601()
+        self._pending_user_timestamp = fixed_user_timestamp
+        messages = self._build_messages(user_input, user_timestamp=fixed_user_timestamp)
         self._pending_action_records = []
 
         try:
@@ -751,13 +766,20 @@ class Agent:
             self._last_step_logs = e.step_logs
             self._pending_final_reply = None
             self._pending_action_records = []
+            self._pending_user_timestamp = None
             raise
 
         self._last_step_logs = step_logs
         self._pending_final_reply = final_reply
         self._pending_action_records = self._inner_loop.get_last_action_records()
 
-    def commit(self, user_input: str, _raw_chunks_reply: str) -> str:
+    def commit(
+        self,
+        user_input: str,
+        _raw_chunks_reply: str,
+        user_timestamp: Optional[str] = None,
+        assistant_timestamp: Optional[str] = None,
+    ) -> str:
         """
         OuterLoop 结束后由 GUI 调用，将本轮写入历史并可能触发记忆提炼。
         _raw_chunks_reply: GUI 侧收到的可见 chunks 拼接，用于无 pending 时兜底。
@@ -770,11 +792,29 @@ class Agent:
         if not final.strip() or final.strip() == "(action step)":
             final = ACTION_ONLY_FALLBACK
         action_records = [dict(record) for record in self._pending_action_records]
+        fixed_user_timestamp = (
+            normalize_iso8601(user_timestamp or "")
+            or self._pending_user_timestamp
+            or now_iso8601()
+        )
+        fixed_assistant_timestamp = (
+            normalize_iso8601(assistant_timestamp or "")
+            or now_iso8601()
+        )
         self._pending_final_reply = None
         self._pending_action_records = []
+        self._pending_user_timestamp = None
 
-        self._history.append({"role": "user",      "content": user_input})
-        assistant_message: Dict[str, object] = {"role": "assistant", "content": final}
+        self._history.append({
+            "role": "user",
+            "content": user_input,
+            "timestamp": fixed_user_timestamp,
+        })
+        assistant_message: Dict[str, object] = {
+            "role": "assistant",
+            "content": final,
+            "timestamp": fixed_assistant_timestamp,
+        }
         if action_records:
             assistant_message["actions"] = action_records
         self._history.append(assistant_message)
@@ -785,6 +825,12 @@ class Agent:
             self._summarize_memory()
 
         return final
+
+    @staticmethod
+    def _format_message_context(content: str, timestamp: str) -> str:
+        if not timestamp:
+            return content
+        return f"[消息时间: {timestamp}]\n{content}"
 
     @staticmethod
     def _normalize_action_records(records) -> List[Dict[str, object]]:

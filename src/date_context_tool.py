@@ -3,9 +3,40 @@ from zoneinfo import ZoneInfo
 
 
 WEEKDAYS_CN = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
+DEFAULT_TIMEZONE = "Asia/Shanghai"
 
 
-def build_date_context(now: datetime = None, tz_name: str = "Asia/Shanghai") -> str:
+def now_iso8601(now: datetime = None, tz_name: str = DEFAULT_TIMEZONE) -> str:
+    """Return a timezone-aware ISO 8601 timestamp with second precision."""
+    tz = ZoneInfo(tz_name)
+    if now is None:
+        current = datetime.now(tz)
+    elif now.tzinfo is None:
+        current = now.replace(tzinfo=tz)
+    else:
+        current = now.astimezone(tz)
+    return current.isoformat(timespec="seconds")
+
+
+def normalize_iso8601(value: str, tz_name: str = DEFAULT_TIMEZONE) -> str:
+    """Normalize stored timestamps, assigning the default timezone to legacy naive values."""
+    if not value or not str(value).strip():
+        return ""
+    text = str(value).strip()
+    parseable = text[:-1] + "+00:00" if text.endswith("Z") else text
+    try:
+        parsed = datetime.fromisoformat(parseable)
+    except ValueError:
+        return text
+    tz = ZoneInfo(tz_name)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=tz)
+    else:
+        parsed = parsed.astimezone(tz)
+    return parsed.isoformat(timespec="seconds")
+
+
+def build_date_context(now: datetime = None, tz_name: str = DEFAULT_TIMEZONE) -> str:
     """Build current date context for prompts, anchored to a timezone."""
     tz = ZoneInfo(tz_name)
     if now is None:

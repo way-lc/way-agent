@@ -1,4 +1,5 @@
 import os
+import inspect
 import tempfile
 import unittest
 
@@ -156,10 +157,15 @@ class AgentBehaviorTest(unittest.TestCase):
     def test_outer_loop_context_includes_previous_reply_and_action_results(self):
         agent = Agent(FakeProvider([["ok"]]))
         agent.set_history([
-            {"role": "user", "content": "上海天气"},
+            {
+                "role": "user",
+                "content": "上海天气",
+                "timestamp": "2026-07-21T09:00:00+08:00",
+            },
             {
                 "role": "assistant",
                 "content": "上海今天晴。",
+                "timestamp": "2026-07-21T09:00:05+08:00",
                 "actions": [
                     {
                         "name": "search",
@@ -170,24 +176,98 @@ class AgentBehaviorTest(unittest.TestCase):
             },
         ])
 
-        messages = agent._build_messages("明天呢？")
+        messages = agent._build_messages(
+            "明天呢？",
+            user_timestamp="2026-07-22T10:15:30+08:00",
+        )
         previous_assistant = messages[-2]
 
         self.assertEqual(previous_assistant["role"], "assistant")
+        self.assertNotIn("消息时间:", previous_assistant["content"])
         self.assertIn("上海今天晴。", previous_assistant["content"])
         self.assertIn("Action: search", previous_assistant["content"])
         self.assertIn("搜索结果: 上海晴 28°C", previous_assistant["content"])
         self.assertNotIn("actions", previous_assistant)
-
-    def test_system_prompt_includes_date_context(self):
-        agent = Agent(
-            FakeProvider([["ok"]]),
-            date_context_func=lambda: "# 当前日期上下文\n今天：2026-06-29（星期一）",
+        self.assertIn("消息时间: 2026-07-22T10:15:30+08:00", messages[-1]["content"])
+        self.assertIn("明天呢？", messages[-1]["content"])
+        self.assertEqual(
+            agent.get_history()[1]["timestamp"],
+            "2026-07-21T09:00:05+08:00",
         )
 
-        messages = agent._build_messages("上海今天的天气")
+    def test_history_preserves_and_normalizes_legacy_message_timestamps(self):
+        agent = Agent(FakeProvider([["ok"]]))
+        agent.set_history([
+            {
+                "role": "user",
+                "content": "昨天发生了什么？",
+                "timestamp": "2026-07-21T09:00:00",
+            },
+            {
+                "role": "assistant",
+                "content": "历史回复",
+                "timestamp": "2026-07-21T09:00:05+08:00",
+            },
+        ])
 
-        self.assertIn("今天：2026-06-29（星期一）", messages[0]["content"])
+        history = agent.get_history()
+        first_build = agent._build_messages(
+            "继续",
+            user_timestamp="2026-07-22T10:15:30+08:00",
+        )
+        second_build = agent._build_messages(
+            "继续",
+            user_timestamp="2026-07-22T10:15:30+08:00",
+        )
+
+        self.assertEqual(history[0]["timestamp"], "2026-07-21T09:00:00+08:00")
+        self.assertEqual(first_build, second_build)
+
+    def test_commit_reuses_user_timestamp_and_records_assistant_timestamp(self):
+        class CapturingProvider(FakeProvider):
+            def __init__(self):
+                super().__init__([["最终回复"]])
+                self.seen_messages = []
+
+            def generate(self, messages, **kwargs):
+                self.seen_messages.append([dict(message) for message in messages])
+                return super().generate(messages, **kwargs)
+
+        provider = CapturingProvider()
+        agent = Agent(provider)
+        user_timestamp = "2026-07-22T10:15:30+08:00"
+        assistant_timestamp = "2026-07-22T10:15:35+08:00"
+
+        displayed = "".join(agent.stream_chat("今天怎么样？", user_timestamp=user_timestamp))
+        agent.commit(
+            "今天怎么样？",
+            displayed,
+            user_timestamp=user_timestamp,
+            assistant_timestamp=assistant_timestamp,
+        )
+
+        history = agent.get_history()
+        next_messages = agent._build_messages(
+            "继续",
+            user_timestamp="2026-07-22T10:16:00+08:00",
+        )
+        self.assertEqual(history[-2]["timestamp"], user_timestamp)
+        self.assertEqual(history[-1]["timestamp"], assistant_timestamp)
+        self.assertEqual(provider.seen_messages[0][-1], next_messages[1])
+
+    def test_system_prompt_uses_agent_file_time_rules_only(self):
+        agent = Agent(FakeProvider([["ok"]]))
+
+        prompt = agent._build_messages(
+            "你好",
+            user_timestamp="2026-07-22T10:15:30+08:00",
+        )[0]["content"]
+
+        self.assertIn("## 时间处理规则", prompt)
+        self.assertNotIn("# 时间理解规则", prompt)
+        self.assertNotIn("当前时间：", prompt)
+        self.assertNotIn("当前日期：", prompt)
+        self.assertNotIn("date_context_func", inspect.signature(Agent.__init__).parameters)
 
     def test_system_prompt_includes_concise_skill_catalog(self):
         agent = Agent(FakeProvider([["ok"]]))

@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta
 import json
 import os
 import tempfile
@@ -11,6 +12,35 @@ from chat_manager import ChatManager
 
 
 class ChatManagerTest(unittest.TestCase):
+    def test_new_conversation_and_messages_use_timezone_aware_timestamps(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manager = ChatManager(conversation_dir=tmpdir)
+            conversation_id = manager.create_conversation()
+            manager.add_message("user", "你好")
+
+            conversation = manager.conversations[conversation_id]
+            created_at = datetime.fromisoformat(conversation["created_at"])
+            message_time = datetime.fromisoformat(conversation["messages"][0]["timestamp"])
+
+            self.assertEqual(created_at.utcoffset(), timedelta(hours=8))
+            self.assertEqual(message_time.utcoffset(), timedelta(hours=8))
+
+    def test_add_message_preserves_supplied_timestamp(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manager = ChatManager(conversation_dir=tmpdir)
+            manager.create_conversation()
+
+            manager.add_message(
+                "user",
+                "你好",
+                timestamp="2026-07-22T10:15:30+08:00",
+            )
+
+            self.assertEqual(
+                manager.get_messages()[0]["timestamp"],
+                "2026-07-22T10:15:30+08:00",
+            )
+
     def test_load_records_invalid_json_errors(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             with open(os.path.join(tmpdir, "broken.json"), "w", encoding="utf-8") as f:

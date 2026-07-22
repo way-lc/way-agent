@@ -26,6 +26,7 @@ from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer
 from PyQt6.QtGui import QAction, QTextCursor
 
 from chat_manager import ChatManager
+from date_context_tool import now_iso8601
 from llm_provider import ProviderFactory, load_config, save_config
 from agent import Agent
 
@@ -39,10 +40,11 @@ class AgentWorker(QThread):
     finished       = pyqtSignal(str)
     error          = pyqtSignal(str)
 
-    def __init__(self, agent: Agent, user_input: str):
+    def __init__(self, agent: Agent, user_input: str, user_timestamp: str):
         super().__init__()
         self.agent = agent
         self.user_input = user_input
+        self.user_timestamp = user_timestamp
         self._running = True
 
     def run(self):
@@ -51,6 +53,7 @@ class AgentWorker(QThread):
             for chunk in self.agent.stream_chat(
                 self.user_input,
                 on_step_event=lambda event: self.step_event.emit(event),
+                user_timestamp=self.user_timestamp,
             ):
                 if not self._running:
                     break
@@ -352,6 +355,7 @@ class ChatWindow(QMainWindow):
         self.worker: AgentWorker = None
         self.assistant_bubble: MessageBubble = None
         self._last_user_input = ""
+        self._last_user_timestamp = ""
         self._assistant_showing_step_event = False
         self._assistant_finalized = False
 
@@ -641,6 +645,7 @@ class ChatWindow(QMainWindow):
             return
 
         self._last_user_input = text
+        self._last_user_timestamp = now_iso8601()
         self.input_edit.clear()
 
         self._add_bubble("user", text)
@@ -651,7 +656,7 @@ class ChatWindow(QMainWindow):
 
         self.statusBar().showMessage("Way 正在思考…")
 
-        self.worker = AgentWorker(self.agent, text)
+        self.worker = AgentWorker(self.agent, text, self._last_user_timestamp)
         self.worker.chunk_received.connect(self._on_chunk)
         self.worker.step_event.connect(self._on_step_event)
         self.worker.finished.connect(self._on_finished)
@@ -680,16 +685,27 @@ class ChatWindow(QMainWindow):
         """OuterLoop 完成：commit 当前轮，持久化历史。"""
         self._assistant_finalized = True
         self._assistant_showing_step_event = False
-        final_reply = self.agent.commit(self._last_user_input, full_reply)
+        assistant_timestamp = now_iso8601()
+        final_reply = self.agent.commit(
+            self._last_user_input,
+            full_reply,
+            user_timestamp=self._last_user_timestamp,
+            assistant_timestamp=assistant_timestamp,
+        )
         if self.assistant_bubble:
             self.assistant_bubble.set_content(final_reply)
             self._scroll_bottom_soon()
-        self.chat_manager.add_message("user",      self._last_user_input)
+        self.chat_manager.add_message(
+            "user",
+            self._last_user_input,
+            timestamp=self._last_user_timestamp,
+        )
         self.chat_manager.add_message(
             "assistant",
             final_reply,
             model=self.agent.provider_name,
             actions=self.agent.get_last_action_records(),
+            timestamp=assistant_timestamp,
         )
 
         self.statusBar().showMessage(f"已就绪 | Way Agent · {self.agent.provider_name}")

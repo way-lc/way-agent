@@ -1,8 +1,9 @@
 import json
 import os
 import uuid
-from datetime import datetime
 from typing import Dict, List, Optional
+
+from date_context_tool import normalize_iso8601, now_iso8601
 
 
 def get_app_data_dir(app_name: str = "WayAgent") -> str:
@@ -62,7 +63,7 @@ class ChatManager:
 
     def create_conversation(self, title: Optional[str] = None) -> str:
         conversation_id = str(uuid.uuid4())
-        now = datetime.now().isoformat()
+        now = now_iso8601()
         self.conversations[conversation_id] = {
             "id": conversation_id,
             "title": title or f"对话 {len(self.conversations) + 1}",
@@ -99,6 +100,7 @@ class ChatManager:
         content: str,
         model: str = None,
         actions: Optional[List[dict]] = None,
+        timestamp: str = None,
     ) -> None:
         if not self.current_conversation_id:
             self.create_conversation()
@@ -106,14 +108,14 @@ class ChatManager:
         entry = {
             "role": role,
             "content": content,
-            "timestamp": datetime.now().isoformat(),
+            "timestamp": normalize_iso8601(timestamp or "") or now_iso8601(),
         }
         if model:
             entry["model"] = model
         if role == "assistant" and actions:
             entry["actions"] = [dict(action) for action in actions]
         conversation["messages"].append(entry)
-        conversation["updated_at"] = datetime.now().isoformat()
+        conversation["updated_at"] = now_iso8601()
 
         # 用第一条用户消息前 30 字作标题
         first_user_msg = next((m for m in conversation["messages"] if m["role"] == "user"), None)
@@ -145,5 +147,5 @@ class ChatManager:
             return
         conversation = self.conversations[self.current_conversation_id]
         conversation["messages"] = []
-        conversation["updated_at"] = datetime.now().isoformat()
+        conversation["updated_at"] = now_iso8601()
         self._save_conversation(self.current_conversation_id)

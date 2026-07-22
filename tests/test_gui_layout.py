@@ -12,7 +12,7 @@ ensure_src_path()
 
 from PyQt6.QtWidgets import QApplication
 
-from gui_main import ChatWindow, MessageBubble
+from gui_main import AgentWorker, ChatWindow, MessageBubble
 from llm_provider import LLMProvider
 
 
@@ -117,22 +117,60 @@ class GuiLayoutTest(unittest.TestCase):
         self.assertEqual(window.assistant_bubble.get_content(), "最终回复")
 
     def test_finished_reply_persists_actions_without_showing_them_in_bubble(self):
-        window = ChatWindow()
+        with patch("gui_main.ProviderFactory.create", return_value=FakeProvider()):
+            window = ChatWindow()
         window._last_user_input = "查天气"
+        window._last_user_timestamp = "2026-07-22T10:15:30+08:00"
         window.assistant_bubble = window._add_bubble("assistant", "处理中")
         actions = [{"name": "search", "output": "隐藏的搜索结果", "is_error": False}]
 
-        with patch.object(window.agent, "commit", return_value="最终回复"), \
+        with patch("gui_main.now_iso8601", return_value="2026-07-22T10:15:35+08:00"), \
+             patch.object(window.agent, "commit", return_value="最终回复") as commit, \
              patch.object(window.agent, "get_last_action_records", return_value=actions), \
              patch.object(window.chat_manager, "add_message") as add_message, \
              patch.object(window, "_load_conversations"):
             window._on_finished("最终回复")
 
+        commit.assert_called_once_with(
+            "查天气",
+            "最终回复",
+            user_timestamp="2026-07-22T10:15:30+08:00",
+            assistant_timestamp="2026-07-22T10:15:35+08:00",
+        )
+        user_call = add_message.call_args_list[0]
         assistant_call = add_message.call_args_list[1]
+        self.assertEqual(user_call.kwargs["timestamp"], "2026-07-22T10:15:30+08:00")
         self.assertEqual(assistant_call.args[:2], ("assistant", "最终回复"))
         self.assertEqual(assistant_call.kwargs["actions"], actions)
+        self.assertEqual(
+            assistant_call.kwargs["timestamp"],
+            "2026-07-22T10:15:35+08:00",
+        )
         self.assertEqual(window.assistant_bubble.get_content(), "最终回复")
         self.assertNotIn("隐藏的搜索结果", window.assistant_bubble.get_content())
+
+    def test_agent_worker_passes_fixed_user_timestamp_to_agent(self):
+        class CapturingAgent:
+            def __init__(self):
+                self.seen = None
+
+            def stream_chat(self, user_input, on_step_event=None, user_timestamp=None):
+                self.seen = (user_input, user_timestamp)
+                yield "ok"
+
+        agent = CapturingAgent()
+        worker = AgentWorker(
+            agent,
+            "今天怎么样？",
+            "2026-07-22T10:15:30+08:00",
+        )
+
+        worker.run()
+
+        self.assertEqual(
+            agent.seen,
+            ("今天怎么样？", "2026-07-22T10:15:30+08:00"),
+        )
 
     def test_initial_selected_conversation_is_synced_to_agent_history(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -146,6 +184,7 @@ class GuiLayoutTest(unittest.TestCase):
                     {
                         "role": "assistant",
                         "content": "上一轮回答",
+                        "timestamp": "2026-07-21T09:00:05+08:00",
                         "actions": [
                             {"name": "search", "output": "隐藏的搜索结果", "is_error": False}
                         ],
@@ -167,6 +206,7 @@ class GuiLayoutTest(unittest.TestCase):
         history = window.agent.get_history()
         self.assertEqual(history[0]["content"], "上一轮问题")
         self.assertEqual(history[1]["content"], "上一轮回答")
+        self.assertEqual(history[1]["timestamp"], "2026-07-21T09:00:05+08:00")
         self.assertEqual(history[1]["actions"][0]["name"], "search")
 
         bubbles = [

@@ -1,14 +1,32 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import unittest
 
 from path_setup import ensure_src_path
 
 ensure_src_path()
 
-from date_context_tool import build_date_context
+from date_context_tool import (
+    build_date_context,
+    normalize_iso8601,
+    now_iso8601,
+)
 
 
 class DateContextToolTest(unittest.TestCase):
+    def test_now_iso8601_uses_shanghai_timezone_with_seconds(self):
+        fixed_now = datetime(2026, 7, 22, 2, 15, 30, tzinfo=timezone.utc)
+
+        timestamp = now_iso8601(now=fixed_now)
+
+        self.assertEqual(timestamp, "2026-07-22T10:15:30+08:00")
+
+    def test_normalize_iso8601_adds_timezone_to_legacy_naive_value(self):
+        timestamp = normalize_iso8601("2026-07-22T10:15:30")
+
+        parsed = datetime.fromisoformat(timestamp)
+        self.assertEqual(timestamp, "2026-07-22T10:15:30+08:00")
+        self.assertEqual(parsed.utcoffset(), timedelta(hours=8))
+
     def test_builds_chinese_date_context_for_relative_dates(self):
         fixed_now = datetime(2026, 6, 29, 9, 30, tzinfo=timezone.utc)
 
