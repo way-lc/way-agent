@@ -3,8 +3,8 @@ Project-native skill registry for Way Agent.
 
 Skills use two-stage loading:
   1. The system prompt exposes only a concise catalog from src/skills/*.md.
-  2. The model calls skill_load to inject the detailed action guide, then
-     follows that guide to call concrete Actions such as shell_exec.
+  2. The model calls skill_load to inject the detailed Tool guide, then
+     follows that guide to call concrete Tools such as shell_exec.
 """
 
 from dataclasses import dataclass
@@ -50,7 +50,7 @@ class SkillRegistry:
     def catalog_prompt(self) -> str:
         lines = [
             "# Skills（两段式加载）",
-            "你可以使用以下技能。system prompt 中只提供简洁描述；当需要使用某个技能时，先调用 `skill_load` 加载详细动作说明，再按照说明调用具体 Action。",
+            "你可以使用以下技能。system prompt 中只提供简洁描述；当需要使用某个技能时，先调用 `skill_load` 加载详细 Tool 说明，再按照说明调用具体 Tool。",
             "",
             "可用 Skills：",
         ]

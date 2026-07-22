@@ -26,9 +26,13 @@ class SkillRegistryTest(unittest.TestCase):
 
         self.assertIn("file_server", catalog)
         self.assertIn("启动本地文件服务", catalog)
+        self.assertIn("调用具体 Tool", catalog)
+        self.assertNotIn("具体 Action", catalog)
         self.assertNotIn("/Users/liuchong/workspace/bin/file_server.py", catalog)
         self.assertIn("/Users/liuchong/workspace/bin/file_server.py", details)
         self.assertIn("directory", details)
+        self.assertIn("Tool 执行成功后", details)
+        self.assertNotIn("Action 执行成功后", details)
 
     def test_registry_only_loads_skill_text_without_execution_dispatch(self):
         registry = SkillRegistry()
@@ -53,7 +57,7 @@ usage: '{"topic": "主题"}'
 这是一个只靠文本文件声明的演示技能。
 
 ## details
-详细动作说明会在 skill_load 时注入上下文。
+详细 Tool 说明会在 skill_load 时注入上下文。
 """,
             )
             registry = SkillRegistry(skills_dir=tmpdir)
@@ -63,7 +67,7 @@ usage: '{"topic": "主题"}'
 
         self.assertIn("demo_skill", catalog)
         self.assertIn("这是一个只靠文本文件声明的演示技能", catalog)
-        self.assertIn("详细动作说明会在 skill_load 时注入上下文", details)
+        self.assertIn("详细 Tool 说明会在 skill_load 时注入上下文", details)
 
     def test_file_server_details_direct_model_to_call_shell_exec(self):
         registry = SkillRegistry()

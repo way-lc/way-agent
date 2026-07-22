@@ -1,6 +1,6 @@
 # Way Agent
 
-Way Agent is a PyQt6 desktop chat agent with configurable LLM providers, local conversation storage, editable persona files, date context injection, and a simple Baidu-backed search action.
+Way Agent is a PyQt6 desktop chat agent with configurable LLM providers, local conversation storage, editable persona files, date context injection, and a simple Baidu-backed search Tool.
 Project skills are loaded from Markdown files under `src/skills/`, using a concise catalog plus on-demand detailed instructions.
 
 ## Project Layout

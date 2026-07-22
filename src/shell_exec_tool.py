@@ -1,5 +1,5 @@
 """
-Generic local command runner for Way Agent actions and skills.
+Generic local command runner for Way Agent Tools and skills.
 
 The tool intentionally uses argv lists instead of shell=True. String commands are
 split with shlex before execution.
