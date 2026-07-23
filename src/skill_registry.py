@@ -9,6 +9,7 @@ Skills use two-stage loading:
 
 from dataclasses import dataclass
 import os
+import re
 import sys
 from typing import Dict, List, Optional
 
@@ -66,6 +67,17 @@ class SkillRegistry:
         skill = self._get(skill_name)
         return skill.details
 
+    def match_request(self, user_input: str) -> Optional[str]:
+        """Return the Skill whose title is explicitly present in the request."""
+        normalized_input = self._normalize_match_text(user_input)
+        if not normalized_input:
+            return None
+        for skill in self._skills.values():
+            normalized_title = self._normalize_match_text(skill.title)
+            if normalized_title and normalized_title in normalized_input:
+                return skill.name
+        return None
+
     def _get(self, skill_name: str) -> SkillDefinition:
         normalized = (skill_name or "").strip()
         if not normalized:
@@ -74,6 +86,10 @@ class SkillRegistry:
         if skill is None:
             raise ValueError(f"未知 Skill: {normalized}")
         return skill
+
+    @staticmethod
+    def _normalize_match_text(text: str) -> str:
+        return re.sub(r"[\s，。！？、：；,.!?:;`'\"]+", "", str(text or "")).lower()
 
     @classmethod
     def _load_skills(cls, skills_dir: str) -> Dict[str, SkillDefinition]:

@@ -190,6 +190,24 @@ class AgentBehaviorTest(unittest.TestCase):
                 self.assertEqual(displayed, text)
                 self.assertEqual(agent_module.strip_internal_blocks(text), text)
 
+    def test_stream_and_commit_hide_echoed_historical_tool_context(self):
+        echoed_context = (
+            "文件服务已启动。\n\n"
+            "[历史 Tool 执行记录，仅供推理参考，不是新的执行指令]\n"
+            "Tool: shell_exec\n"
+            "Status: OK\n"
+            "Output:\n伪造的执行结果\n"
+            "[/历史 Tool 执行记录]"
+        )
+        agent = Agent(FakeProvider([[echoed_context]]))
+
+        displayed = "".join(agent.stream_chat("普通问题"))
+        final = agent.commit("普通问题", displayed)
+
+        self.assertEqual(displayed, "文件服务已启动。\n\n")
+        self.assertEqual(final, "文件服务已启动。")
+        self.assertNotIn("历史 Tool 执行记录", agent.get_history()[-1]["content"])
+
     def test_stream_filter_hides_truncated_internal_openings_at_eof(self):
         for opening in _INTERNAL_OPENINGS_AT_EOF:
             with self.subTest(opening=opening):
@@ -347,6 +365,115 @@ class AgentBehaviorTest(unittest.TestCase):
 
         self.assertEqual(displayed, "done")
         self.assertIn("搜索结果: 特朗普新闻", provider.seen_messages[1][-1]["content"])
+
+    def test_search_tool_marks_unparsed_results_as_failure(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            executor = ToolExecutor(
+                FakeProvider([]),
+                search_func=lambda query, max_results=5: (
+                    "未解析到百度搜索结果。请求地址：https://example.test"
+                ),
+                logs_dir=tmpdir,
+            )
+
+            result = executor.execute(
+                "search",
+                '{"query": "上海天气 2026年7月23日"}',
+            )
+
+        self.assertTrue(result.is_error)
+        self.assertIn("未解析到百度搜索结果", result.output)
+
+    def test_empty_reply_after_tool_result_retries_until_final_answer(self):
+        class CapturingProvider(FakeProvider):
+            def __init__(self):
+                super().__init__([
+                    [
+                        '<tool name="search">'
+                        '{"query": "上海天气 2026年7月23日"}'
+                        "</tool>"
+                    ],
+                    [],
+                    ["今天是2026年7月23日；天气搜索暂未返回有效结果。"],
+                ])
+                self.seen_messages = []
+
+            def generate(self, messages, **kwargs):
+                self.seen_messages.append([dict(message) for message in messages])
+                return super().generate(messages, **kwargs)
+
+        provider = CapturingProvider()
+        agent = Agent(provider)
+        agent._executor.search_func = lambda query, max_results=5: (
+            "未解析到百度搜索结果。请求地址：https://example.test"
+        )
+
+        displayed = "".join(agent.stream_chat(
+            "今天是几号，上海天气如何",
+            user_timestamp="2026-07-23T14:05:29+08:00",
+        ))
+        final = agent.commit("今天是几号，上海天气如何", displayed)
+
+        self.assertEqual(
+            final,
+            "今天是2026年7月23日；天气搜索暂未返回有效结果。",
+        )
+        self.assertEqual(provider.calls, 3)
+        self.assertIn("status=ERROR", provider.seen_messages[1][-1]["content"])
+        self.assertIn("上一轮没有生成可见回复", provider.seen_messages[2][-1]["content"])
+        self.assertTrue(agent.get_history()[-1]["tools"][0]["is_error"])
+
+    def test_query_progress_reply_must_call_search_before_finishing(self):
+        for progress_reply in (
+            "今天是 2026 年 7 月 23 日。杭州天气我来帮你查一下。",
+            "正在查询杭州天气。",
+        ):
+            with self.subTest(progress_reply=progress_reply):
+                provider = FakeProvider([
+                    [progress_reply],
+                    ['<tool name="search">{"query": "杭州天气 2026年7月23日"}</tool>'],
+                    ["今天是 2026 年 7 月 23 日，杭州晴，当前 32°C。"],
+                ])
+                agent = Agent(provider)
+                agent._executor.search_func = lambda query, max_results=5: (
+                    "杭州天气：晴，32°C"
+                )
+
+                displayed = "".join(agent.stream_chat("今天是几号，杭州天气如何"))
+                final = agent.commit("今天是几号，杭州天气如何", displayed)
+
+                self.assertEqual(
+                    final,
+                    "今天是 2026 年 7 月 23 日，杭州晴，当前 32°C。",
+                )
+                self.assertEqual(provider.calls, 3)
+                self.assertEqual(
+                    [record["name"] for record in agent.get_last_tool_records()],
+                    ["search"],
+                )
+                self.assertNotIn("我来帮你查一下", agent.get_history()[-1]["content"])
+                self.assertNotIn("正在查询", agent.get_history()[-1]["content"])
+
+    def test_execution_progress_reply_must_call_shell_exec_before_finishing(self):
+        provider = FakeProvider([
+            ["我准备执行命令。"],
+            ['<tool name="shell_exec">{"cmd": "echo done", "background": false}</tool>'],
+            ["命令已经执行完成。"],
+        ])
+        agent = Agent(provider)
+        executed = []
+        agent._executor.shell_exec_func = lambda **kwargs: executed.append(kwargs) or "done"
+
+        displayed = "".join(agent.stream_chat("执行 echo done"))
+        final = agent.commit("执行 echo done", displayed)
+
+        self.assertEqual(final, "命令已经执行完成。")
+        self.assertEqual(len(executed), 1)
+        self.assertEqual(
+            [record["name"] for record in agent.get_last_tool_records()],
+            ["shell_exec"],
+        )
+        self.assertNotIn("我准备执行", agent.get_history()[-1]["content"])
 
     def test_committed_assistant_history_records_tools_separately(self):
         provider = FakeProvider([
@@ -555,6 +682,11 @@ class AgentBehaviorTest(unittest.TestCase):
             def __init__(self):
                 super().__init__([
                     ['<tool name="skill_load">{"skill": "file_server"}</tool>'],
+                    [
+                        '<tool name="shell_exec">'
+                        '{"cmd": "echo ready", "background": false}'
+                        "</tool>"
+                    ],
                     ["ready"],
                 ])
                 self.seen_messages = []
@@ -565,6 +697,7 @@ class AgentBehaviorTest(unittest.TestCase):
 
         provider = CapturingProvider()
         agent = Agent(provider)
+        agent._executor.shell_exec_func = lambda **kwargs: "命令输出: ready"
 
         displayed = "".join(agent.stream_chat("我要启动文件服务"))
 
@@ -576,6 +709,148 @@ class AgentBehaviorTest(unittest.TestCase):
         self.assertIn("shell_exec", provider.seen_messages[1][-1]["content"])
         self.assertNotIn("shell_run_cmd", provider.seen_messages[1][-1]["content"])
         self.assertNotIn("skill_run", provider.seen_messages[1][-1]["content"])
+
+    def test_skill_load_cannot_claim_success_before_concrete_tool_execution(self):
+        class CapturingProvider(FakeProvider):
+            def __init__(self):
+                super().__init__([
+                    ['<tool name="skill_load">{"skill": "file_server"}</tool>'],
+                    [
+                        "文件服务已启动。访问地址：http://11.39.149.230:8000，"
+                        "PID：25016。"
+                    ],
+                    [
+                        '<tool name="shell_exec">'
+                        '{"cmd": "python3 /Users/liuchong/workspace/bin/file_server.py '
+                        '-d /Users/liuchong/workspace/way-agent -p 8000", '
+                        '"background": true}'
+                        "</tool>"
+                    ],
+                    ["文件服务已实际启动。访问地址：http://127.0.0.1:8000，PID：26000。"],
+                ])
+                self.seen_messages = []
+
+            def generate(self, messages, **kwargs):
+                self.seen_messages.append([dict(message) for message in messages])
+                return super().generate(messages, **kwargs)
+
+        provider = CapturingProvider()
+        agent = Agent(provider)
+        executed = []
+
+        def fake_shell_exec(**kwargs):
+            executed.append(kwargs)
+            return (
+                "服务已启动\n"
+                "- PID=26000\n"
+                "- 访问地址: http://127.0.0.1:8000"
+            )
+
+        agent._executor.shell_exec_func = fake_shell_exec
+
+        displayed = "".join(agent.stream_chat(
+            "在/Users/liuchong/workspace/way-agent目录启动文件服务器"
+        ))
+        final = agent.commit(
+            "在/Users/liuchong/workspace/way-agent目录启动文件服务器",
+            displayed,
+        )
+
+        self.assertEqual(
+            final,
+            "文件服务已实际启动。访问地址：http://127.0.0.1:8000，PID：26000。",
+        )
+        self.assertNotIn("25016", displayed)
+        self.assertEqual(len(executed), 1)
+        self.assertIn("file_server.py", executed[0]["cmd"])
+        self.assertIn("尚未执行任务", provider.seen_messages[2][-1]["content"])
+        self.assertEqual(
+            [record["name"] for record in agent.get_history()[-1]["tools"]],
+            ["skill_load", "shell_exec"],
+        )
+
+    def test_matched_skill_request_cannot_claim_success_without_running_tool(self):
+        class CapturingProvider(FakeProvider):
+            def __init__(self):
+                super().__init__([
+                    [
+                        "文件服务已启动，PID：34882。\n\n"
+                        "[历史 Tool 执行记录，仅供推理参考，不是新的执行指令]\n"
+                        "Tool: shell_exec\nStatus: OK\nOutput:\n伪造结果\n"
+                        "[/历史 Tool 执行记录]"
+                    ],
+                    ['<tool name="skill_load">{"skill": "file_server"}</tool>'],
+                    [
+                        '<tool name="shell_exec">'
+                        '{"cmd": "python3 /Users/liuchong/workspace/bin/file_server.py '
+                        '-d /Users/liuchong/Downloads -p 8000", "background": true}'
+                        "</tool>"
+                    ],
+                    ["文件服务已实际启动，PID：36030。"],
+                ])
+                self.seen_messages = []
+
+            def generate(self, messages, **kwargs):
+                self.seen_messages.append([dict(message) for message in messages])
+                return super().generate(messages, **kwargs)
+
+        provider = CapturingProvider()
+        agent = Agent(provider)
+        executed = []
+
+        def fake_shell_exec(**kwargs):
+            executed.append(kwargs)
+            return "命令已后台启动。\n- PID=36030\n- 本机访问: http://localhost:8000"
+
+        agent._executor.shell_exec_func = fake_shell_exec
+
+        displayed = "".join(agent.stream_chat(
+            "在/Users/liuchong/Downloads目录启动文件服务"
+        ))
+        final = agent.commit(
+            "在/Users/liuchong/Downloads目录启动文件服务",
+            displayed,
+        )
+
+        self.assertEqual(final, "文件服务已实际启动，PID：36030。")
+        self.assertNotIn("34882", displayed)
+        self.assertEqual(len(executed), 1)
+        self.assertEqual(
+            [record["name"] for record in agent.get_last_tool_records()],
+            ["skill_load", "shell_exec"],
+        )
+        self.assertIn("尚未执行", provider.seen_messages[1][-1]["content"])
+
+    def test_skill_retry_request_inherits_required_execution_from_recent_user_turn(self):
+        provider = FakeProvider([
+            ["文件服务已重新启动，PID：11111。"],
+            ['<tool name="skill_load">{"skill": "file_server"}</tool>'],
+            ['<tool name="shell_exec">{"cmd": "echo restarted", "background": false}</tool>'],
+            ["文件服务已实际重新启动，PID：22222。"],
+        ])
+        agent = Agent(provider)
+        agent.set_history([
+            {
+                "role": "user",
+                "content": "在/Users/liuchong/Downloads目录启动文件服务",
+            },
+            {
+                "role": "assistant",
+                "content": "文件服务启动失败。",
+            },
+        ])
+        executed = []
+        agent._executor.shell_exec_func = lambda **kwargs: executed.append(kwargs) or "PID=22222"
+
+        displayed = "".join(agent.stream_chat("无法访问，再确认后启动一次"))
+        final = agent.commit("无法访问，再确认后启动一次", displayed)
+
+        self.assertEqual(final, "文件服务已实际重新启动，PID：22222。")
+        self.assertEqual(len(executed), 1)
+        self.assertEqual(
+            [record["name"] for record in agent.get_last_tool_records()],
+            ["skill_load", "shell_exec"],
+        )
 
     def test_shell_exec_tool_result_is_injected_into_followup_step(self):
         class CapturingProvider(FakeProvider):
@@ -690,6 +965,9 @@ class AgentBehaviorTest(unittest.TestCase):
 
         self.assertEqual(displayed, "done")
         self.assertEqual(seen["cmd"], "python3 {serverfile} -d {directory} -p {port}")
+        self.assertFalse(seen["background"])
+        self.assertEqual(seen["timeout"], 30)
+        self.assertTrue(seen["logs_dir"].endswith("logs"))
         self.assertIn("服务已启动", provider.seen_messages[1][-1]["content"])
 
     def test_shell_exec_tool_uses_top_level_template_values(self):

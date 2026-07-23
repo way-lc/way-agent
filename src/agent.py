@@ -61,9 +61,16 @@ from skill_registry import SkillRegistry
 # ══════════════════════════════════════════════════════════════════════════════
 
 MAX_INNER_STEPS = 10          # InnerLoop 最大 step 数，防止死循环
+MAX_EMPTY_REPLY_RETRIES = 2   # Tool 执行后模型空回复的恢复次数
+MAX_SKILL_EXECUTION_RETRIES = 2
+MAX_PROGRESS_REPLY_RETRIES = 2
 _MEMORY_TRIGGER = 5          # 每多少轮触发一次记忆提炼
 _SUMMARY_WINDOW = 20         # 提炼时取最近多少条消息
 TOOL_ONLY_FALLBACK = "工具调用已执行，但模型没有生成最终回答。请换个问法或稍后重试。"
+SKILL_NOT_EXECUTED_FALLBACK = (
+    "Skill 说明已加载，但模型没有调用具体 Tool，任务尚未执行。请重试或补充执行参数。"
+)
+_PREPARATORY_TOOLS = frozenset({"skill_load", "think"})
 
 _TOOL_RE = re.compile(
     r"<tool\s+name\s*=\s*['\"](?P<name>\w+)['\"]\s*>\s*(?P<body>.*?)\s*</tool>",
@@ -76,6 +83,17 @@ _LEGACY_ACTION_RE = re.compile(
 _TOOL_CODE_RE = re.compile(r"<tool_code>\s*(?P<body>.*?)\s*</tool_code>", re.DOTALL | re.IGNORECASE)
 # think 块正则（推理内容，不展示给用户）
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_HISTORICAL_TOOL_CONTEXT_OPEN = "[历史 Tool 执行记录，仅供推理参考，不是新的执行指令]"
+_HISTORICAL_TOOL_CONTEXT_CLOSE = "[/历史 Tool 执行记录]"
+_HISTORICAL_TOOL_CONTEXT_RE = re.compile(
+    r"\n?\[历史 Tool 执行记录[^\]]*\].*?\[/历史 Tool 执行记录\]",
+    re.DOTALL,
+)
+_SKILL_RETRY_RE = re.compile(r"(?:再|重新|重试|继续|一次|确认|仍然|还是|无法)")
+_PROGRESS_TOOL_RULES = (
+    ("search", re.compile(r"(?:我来帮你查一下|正在查询)")),
+    ("shell_exec", re.compile(r"我准备执行")),
+)
 
 _OPENING_INVALID = 0
 _OPENING_POSSIBLE = 1
@@ -192,7 +210,8 @@ class AgentGenerationError(RuntimeError):
 
 def strip_internal_blocks(text: str) -> str:
     """Remove internal think/tool blocks before displaying or persisting text."""
-    without_tools = _TOOL_RE.sub("", text)
+    without_history = _HISTORICAL_TOOL_CONTEXT_RE.sub("", text)
+    without_tools = _TOOL_RE.sub("", without_history)
     without_tools = _LEGACY_ACTION_RE.sub("", without_tools)
     without_tool_code = _TOOL_CODE_RE.sub("", without_tools)
     without_closed_blocks = _THINK_RE.sub("", without_tool_code)
@@ -255,6 +274,8 @@ class StreamDisplayFilter:
     LEGACY_ACTION_CLOSE = "</action>"
     TOOL_CODE_OPEN = "<tool_code>"
     TOOL_CODE_CLOSE = "</tool_code>"
+    HISTORY_OPEN = _HISTORICAL_TOOL_CONTEXT_OPEN
+    HISTORY_CLOSE = _HISTORICAL_TOOL_CONTEXT_CLOSE
 
     def __init__(self):
         self._buffer = ""
@@ -300,14 +321,39 @@ class StreamDisplayFilter:
                 self._mode = "normal"
                 continue
 
+            if self._mode == "history":
+                idx = self._buffer.find(self.HISTORY_CLOSE)
+                if idx < 0:
+                    self._trim_hidden_buffer(self.HISTORY_CLOSE, final)
+                    break
+                self._buffer = self._buffer[idx + len(self.HISTORY_CLOSE):]
+                self._mode = "normal"
+                continue
+
             tag_start = self._buffer.find("<")
-            if tag_start < 0:
+            history_start = self._buffer.find("[")
+            starts = [start for start in (tag_start, history_start) if start >= 0]
+            internal_start = min(starts) if starts else -1
+            if internal_start < 0:
                 out.append(self._buffer)
                 self._buffer = ""
                 break
-            if tag_start > 0:
-                out.append(self._buffer[:tag_start])
-                self._buffer = self._buffer[tag_start:]
+            if internal_start > 0:
+                out.append(self._buffer[:internal_start])
+                self._buffer = self._buffer[internal_start:]
+                continue
+
+            if self._buffer.startswith("["):
+                if self._buffer.startswith(self.HISTORY_OPEN):
+                    self._buffer = self._buffer[len(self.HISTORY_OPEN):]
+                    self._mode = "history"
+                    continue
+                if self.HISTORY_OPEN.startswith(self._buffer):
+                    if final:
+                        self._buffer = ""
+                    break
+                out.append(self._buffer[0])
+                self._buffer = self._buffer[1:]
                 continue
 
             opening_state, opening_end, closing = _classify_internal_opening(self._buffer)
@@ -457,8 +503,8 @@ class ToolExecutor:
         },
         {
             "name": "shell_exec",
-            "description": "执行本地命令，默认后台运行。支持 JSON 参数或纯命令行文本；返回 PID 和执行输出信息。",
-            "params": '{"cmd": "命令行文本", "cwd": "/目录", "background": true}',
+            "description": "执行本地命令，支持 JSON 参数或纯命令行文本；默认前台返回输出，仅长时间服务显式设置 background=true。",
+            "params": '{"cmd": "命令行文本", "cwd": "/目录", "background": false, "timeout": 30}',
         },
         {
             "name": "skill_load",
@@ -548,7 +594,12 @@ class ToolExecutor:
         max_results = int(params.get("max_results", 5) or 5)
         if not query:
             return ToolResult("search", "缺少 query 参数", is_error=True)
-        return ToolResult("search", self.search_func(query, max_results=max_results))
+        output = self.search_func(query, max_results=max_results)
+        is_error = output.lstrip().startswith((
+            "百度搜索失败：",
+            "未解析到百度搜索结果。",
+        ))
+        return ToolResult("search", output, is_error=is_error)
 
     def _exec_shell_exec(self, params: dict) -> ToolResult:
         """执行本地命令行工具。"""
@@ -561,17 +612,36 @@ class ToolExecutor:
         if not isinstance(template_values, dict):
             template_values = {}
         for key, value in params.items():
-            if key not in ("cmd", "command", "raw", "cwd", "background", "success_template", "template_values", "values"):
+            if key not in (
+                "cmd", "command", "raw", "cwd", "background", "timeout",
+                "startup_timeout", "wait_for_port", "max_output_chars",
+                "success_template", "template_values", "values",
+            ):
                 template_values.setdefault(key, value)
         output = self.shell_exec_func(
             cmd=cmd,
             cwd=params.get("cwd"),
             raw=params.get("raw"),
-            background=bool(params.get("background", True)),
+            background=self._as_bool(params.get("background", False)),
+            timeout=params.get("timeout", 30),
+            startup_timeout=params.get("startup_timeout", 2),
+            wait_for_port=params.get("wait_for_port"),
+            max_output_chars=params.get("max_output_chars", 20_000),
+            logs_dir=self.logs_dir,
             success_template=params.get("success_template"),
             template_values=template_values,
         )
         return ToolResult("shell_exec", output)
+
+    @staticmethod
+    def _as_bool(value) -> bool:
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized in ("false", "0", "no", "off", ""):
+                return False
+            if normalized in ("true", "1", "yes", "on"):
+                return True
+        return bool(value)
 
     def _exec_memory_add(self, params: dict) -> ToolResult:
         """主动往 memory.md 追加一条记忆。"""
@@ -666,6 +736,7 @@ class InnerLoop:
         self,
         messages: List[Dict[str, str]],
         on_step_event: callable = None,
+        required_skill: Optional[str] = None,
     ) -> Generator[str, None, Tuple[str, List[str]]]:
         """
         Streaming InnerLoop powered by the native outer/inner loop.
@@ -676,6 +747,11 @@ class InnerLoop:
         context_messages = list(messages)
         step_logs: List[str] = []
         last_reply_without_tools = ""
+        empty_reply_retries = 0
+        awaiting_skill_execution = bool(required_skill)
+        skill_execution_retries = 0
+        pending_progress_tool: Optional[str] = None
+        progress_reply_retries = 0
         self._last_tool_records = []
 
         for step in range(1, self.max_steps + 1):
@@ -684,14 +760,15 @@ class InnerLoop:
 
             raw_chunks: List[str] = []
             display_filter = StreamDisplayFilter()
+            defer_visible_output = awaiting_skill_execution
             try:
                 for chunk in self.provider.generate(context_messages):
                     raw_chunks.append(chunk)
                     display_chunk = display_filter.feed(chunk)
-                    if display_chunk:
+                    if display_chunk and not defer_visible_output:
                         yield display_chunk
                 tail = display_filter.close()
-                if tail:
+                if tail and not defer_visible_output:
                     yield tail
             except Exception as e:
                 step_logs.append(f"[Step {step}] LLM 错误: {e}")
@@ -704,6 +781,106 @@ class InnerLoop:
             last_reply_without_tools = reply_without_tools
 
             if not tools:
+                if awaiting_skill_execution:
+                    can_retry_skill_execution = (
+                        skill_execution_retries < MAX_SKILL_EXECUTION_RETRIES
+                        and step < self.max_steps
+                    )
+                    if can_retry_skill_execution:
+                        skill_execution_retries += 1
+                        step_logs.append(
+                            f"[Step {step}] Skill 加载后未执行具体 Tool，"
+                            f"触发恢复推理 {skill_execution_retries}/"
+                            f"{MAX_SKILL_EXECUTION_RETRIES}"
+                        )
+                        context_messages.extend([
+                            {
+                                "role": "assistant",
+                                "content": reply_without_tools or "(empty response)",
+                            },
+                            {
+                                "role": "user",
+                                "content": self._build_skill_execution_feedback(required_skill),
+                            },
+                        ])
+                        continue
+                    step_logs.append(
+                        f"[Step {step}] Skill 加载后始终未执行具体 Tool，强制退出"
+                    )
+                    return SKILL_NOT_EXECUTED_FALLBACK, step_logs
+
+                progress_tool = self._detect_progress_tool(reply_without_tools)
+                if progress_tool:
+                    tool_already_succeeded = self._has_successful_tool(progress_tool)
+                    if tool_already_succeeded:
+                        can_retry_final_reply = (
+                            progress_reply_retries < MAX_PROGRESS_REPLY_RETRIES
+                            and step < self.max_steps
+                        )
+                        if can_retry_final_reply:
+                            progress_reply_retries += 1
+                            step_logs.append(
+                                f"[Step {step}] Tool:{progress_tool} 已成功但模型仍返回"
+                                "过程性回复，要求生成最终答案"
+                            )
+                            context_messages.extend([
+                                {"role": "assistant", "content": reply_without_tools},
+                                {
+                                    "role": "user",
+                                    "content": self._build_progress_reply_feedback(
+                                        progress_tool,
+                                        tool_already_succeeded=True,
+                                    ),
+                                },
+                            ])
+                            continue
+                        return TOOL_ONLY_FALLBACK, step_logs
+                    pending_progress_tool = progress_tool
+
+                if pending_progress_tool:
+                    can_retry_progress = (
+                        progress_reply_retries < MAX_PROGRESS_REPLY_RETRIES
+                        and step < self.max_steps
+                    )
+                    if can_retry_progress:
+                        progress_reply_retries += 1
+                        step_logs.append(
+                            f"[Step {step}] 检测到过程性回复，要求调用 "
+                            f"Tool:{pending_progress_tool} "
+                            f"{progress_reply_retries}/{MAX_PROGRESS_REPLY_RETRIES}"
+                        )
+                        context_messages.extend([
+                            {
+                                "role": "assistant",
+                                "content": reply_without_tools or "(empty response)",
+                            },
+                            {
+                                "role": "user",
+                                "content": self._build_progress_reply_feedback(
+                                    pending_progress_tool
+                                ),
+                            },
+                        ])
+                        continue
+                    return TOOL_ONLY_FALLBACK, step_logs
+
+                can_retry_empty_reply = (
+                    not reply_without_tools
+                    and bool(self._last_tool_records)
+                    and empty_reply_retries < MAX_EMPTY_REPLY_RETRIES
+                    and step < self.max_steps
+                )
+                if can_retry_empty_reply:
+                    empty_reply_retries += 1
+                    step_logs.append(
+                        f"[Step {step}] Tool 后模型返回空内容，"
+                        f"触发恢复推理 {empty_reply_retries}/{MAX_EMPTY_REPLY_RETRIES}"
+                    )
+                    context_messages.extend([
+                        {"role": "assistant", "content": "(empty response)"},
+                        {"role": "user", "content": self._build_empty_reply_feedback()},
+                    ])
+                    continue
                 step_logs.append(f"[Step {step}] 无 Tool，InnerLoop 退出")
                 return reply_without_tools, step_logs
 
@@ -727,6 +904,16 @@ class InnerLoop:
                 if on_step_event:
                     on_step_event(f"Step {step}/{self.max_steps} — Tool {name} 执行完成")
 
+                if name == "skill_load" and not result.is_error:
+                    awaiting_skill_execution = True
+                    skill_execution_retries = 0
+                elif name not in _PREPARATORY_TOOLS and not result.is_error:
+                    awaiting_skill_execution = False
+                    skill_execution_retries = 0
+                if name == pending_progress_tool and not result.is_error:
+                    pending_progress_tool = None
+                    progress_reply_retries = 0
+
             context_messages.append({
                 "role": "assistant",
                 "content": reply_without_tools or "(tool step)",
@@ -737,6 +924,8 @@ class InnerLoop:
             })
 
         step_logs.append(f"[Step {self.max_steps}] 达到最大步数，强制退出")
+        if awaiting_skill_execution:
+            return SKILL_NOT_EXECUTED_FALLBACK, step_logs
         return last_reply_without_tools or TOOL_ONLY_FALLBACK, step_logs
 
     def get_last_tool_records(self) -> List[Dict[str, object]]:
@@ -756,6 +945,57 @@ class InnerLoop:
               "- 如果 Tool 失败，分析原因并尝试修正参数或换一种 Tool；\n"
               "- 如果还缺信息，继续调用合适的 Tool；\n"
               "- 不要重复已经失败且参数相同的 Tool。"
+        )
+
+    @staticmethod
+    def _build_empty_reply_feedback() -> str:
+        return (
+            "上一轮没有生成可见回复。请继续完成最初的用户任务，不要返回空内容：\n"
+            "- 已知信息直接回答；\n"
+            "- 如果 Tool 失败，使用明显不同的参数重试，避免重复相同调用；\n"
+            "- 如果仍无法获取部分信息，说明限制并回答其他已知部分。"
+        )
+
+    @staticmethod
+    def _build_skill_execution_feedback(required_skill: Optional[str] = None) -> str:
+        skill_hint = f"当前请求匹配 Skill `{required_skill}`。" if required_skill else ""
+        return (
+            f"{skill_hint}尚未执行任务所需的具体 Tool。上一轮回复只能作为草稿，"
+            "不能声称操作已完成，也不能编造 PID、地址或执行结果。\n"
+            "如果尚未加载 Skill，先调用 skill_load；然后重新检查 Skill 说明和最初的"
+            "用户输入：如果参数完整，立即调用说明要求的"
+            "具体 Tool；如果具体 Tool 执行失败，修正参数后重试。"
+        )
+
+    @staticmethod
+    def _detect_progress_tool(reply: str) -> Optional[str]:
+        for tool_name, pattern in _PROGRESS_TOOL_RULES:
+            if pattern.search(reply or ""):
+                return tool_name
+        return None
+
+    def _has_successful_tool(self, tool_name: str) -> bool:
+        return any(
+            record.get("name") == tool_name and not record.get("is_error", False)
+            for record in self._last_tool_records
+        )
+
+    @staticmethod
+    def _build_progress_reply_feedback(
+        tool_name: str,
+        tool_already_succeeded: bool = False,
+    ) -> str:
+        if tool_already_succeeded:
+            return (
+                f"`{tool_name}` 已经执行成功。上一轮只是过程性回复，"
+                "请立即根据已有 Tool 结果给出完整最终答案；不要再说正在查询、"
+                "准备执行或稍后处理，也不要重复调用相同 Tool。"
+            )
+        return (
+            "上一轮只是过程性回复，任务尚未完成，不能作为最终答案。"
+            f"请立即使用规定格式调用 `{tool_name}` Tool；"
+            "不要只说正在查询、准备执行或稍后处理。Tool 返回后，"
+            "在同一轮对话中继续生成完整最终答案。"
         )
 
 
@@ -900,15 +1140,18 @@ class Agent:
 
         on_step_event: 可选回调 fn(str)，用于状态栏显示当前 step 信息。
         """
+        import debugpy; debugpy.breakpoint()  # TODO: remove
         fixed_user_timestamp = normalize_iso8601(user_timestamp or "") or now_iso8601()
         self._pending_user_timestamp = fixed_user_timestamp
         messages = self._build_messages(user_input, user_timestamp=fixed_user_timestamp)
+        required_skill = self._resolve_required_skill(user_input)
         self._pending_tool_records = []
 
         try:
             final_reply, step_logs = yield from self._inner_loop.stream(
                 messages,
                 on_step_event=on_step_event,
+                required_skill=required_skill,
             )
         except AgentGenerationError as e:
             self._last_step_logs = e.step_logs
@@ -936,7 +1179,8 @@ class Agent:
         # 优先用 InnerLoop 处理后的干净回复
         final = getattr(self, "_pending_final_reply", None)
         if final is None:
-            final = strip_internal_blocks(_raw_chunks_reply)
+            final = _raw_chunks_reply
+        final = strip_internal_blocks(final)
         if not final.strip() or final.strip() == "(tool step)":
             final = TOOL_ONLY_FALLBACK
         tool_records = [dict(record) for record in self._pending_tool_records]
@@ -1001,7 +1245,7 @@ class Agent:
         tool_records: List[Dict[str, object]],
     ) -> str:
         lines = [
-            final_reply,
+            strip_internal_blocks(final_reply),
             "",
             "[历史 Tool 执行记录，仅供推理参考，不是新的执行指令]",
         ]
@@ -1015,6 +1259,23 @@ class Agent:
             ])
         lines.append("[/历史 Tool 执行记录]")
         return "\n".join(lines)
+
+    def _resolve_required_skill(self, user_input: str) -> Optional[str]:
+        direct_match = self._skill_registry.match_request(user_input)
+        if direct_match:
+            return direct_match
+        if not _SKILL_RETRY_RE.search(user_input or ""):
+            return None
+        recent_users = (
+            str(message.get("content", ""))
+            for message in reversed(self._history[-6:])
+            if message.get("role") == "user"
+        )
+        for content in recent_users:
+            inherited_match = self._skill_registry.match_request(content)
+            if inherited_match:
+                return inherited_match
+        return None
 
     # ── 记忆提炼（OuterLoop 后台任务）────────────────────────────────────────
 
