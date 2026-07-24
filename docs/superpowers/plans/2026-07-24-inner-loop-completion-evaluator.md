@@ -522,7 +522,23 @@ def test_valid_unresolved_verdicts_hit_step_limit_without_leaking_candidate(self
 
     self.assertEqual(chunks, [])
     self.assertEqual(final, UNRESOLVED_TASK_FALLBACK)
+
+def test_tool_only_step_limit_uses_unresolved_fallback(self):
+    provider = FakeProvider([
+        ['<tool name="think">{"content":"internal 1"}</tool>'],
+        ['<tool name="think">{"content":"internal 2"}</tool>'],
+    ])
+    agent = Agent(provider)
+    agent._inner_loop.max_steps = 2
+
+    displayed = "".join(agent.stream_chat("keep using tools"))
+    final = agent.commit("keep using tools", displayed)
+
+    self.assertEqual(final, UNRESOLVED_TASK_FALLBACK)
+    self.assertEqual(displayed, "")
 ```
+
+Replace the previous `test_tool_only_turn_does_not_commit_internal_placeholder` expectation with `test_tool_only_step_limit_uses_unresolved_fallback`; the deterministic unresolved fallback supersedes `TOOL_ONLY_FALLBACK` when the step limit is exhausted.
 
 - [ ] **Step 2: Run the failure tests and verify RED**
 
@@ -531,7 +547,8 @@ Run:
 ```bash
 PYTHONPATH=tests python3 -m unittest \
   tests.test_agent_behavior.AgentBehaviorTest.test_two_consecutive_evaluator_failures_return_safe_fallback \
-  tests.test_agent_behavior.AgentBehaviorTest.test_valid_unresolved_verdicts_hit_step_limit_without_leaking_candidate
+  tests.test_agent_behavior.AgentBehaviorTest.test_valid_unresolved_verdicts_hit_step_limit_without_leaking_candidate \
+  tests.test_agent_behavior.AgentBehaviorTest.test_tool_only_step_limit_uses_unresolved_fallback
 ```
 
 Expected: FAIL because evaluator failures and loop exhaustion do not have safe deterministic fallbacks.
@@ -591,7 +608,8 @@ Run:
 ```bash
 PYTHONPATH=tests python3 -m unittest \
   tests.test_agent_behavior.AgentBehaviorTest.test_two_consecutive_evaluator_failures_return_safe_fallback \
-  tests.test_agent_behavior.AgentBehaviorTest.test_valid_unresolved_verdicts_hit_step_limit_without_leaking_candidate
+  tests.test_agent_behavior.AgentBehaviorTest.test_valid_unresolved_verdicts_hit_step_limit_without_leaking_candidate \
+  tests.test_agent_behavior.AgentBehaviorTest.test_tool_only_step_limit_uses_unresolved_fallback
 PYTHONPATH=tests python3 -m unittest tests.test_agent_behavior
 ```
 
@@ -619,6 +637,36 @@ git commit -m "fix: fail closed when completion evaluation fails"
 - [ ] **Step 1: Add failed-Tool contradiction and persistence tests**
 
 ```python
+def test_provider_failure_is_wrapped_as_evaluation_error(self):
+    provider = CapturingProvider(RuntimeError("network down"))
+    with self.assertRaisesRegex(EvaluationError, "Evaluator provider failed"):
+        CompletionEvaluator(provider).evaluate("你好", [], "你好！")
+
+def test_rejects_invalid_json_and_missing_fields(self):
+    for response in (
+        "not-json",
+        '{"resolved":true,"reason":"missing next step"}',
+    ):
+        with self.subTest(response=response):
+            with self.assertRaises(EvaluationError):
+                CompletionEvaluator(CapturingProvider(response)).evaluate(
+                    "你好", [], "你好！"
+                )
+
+def test_trace_output_is_bounded_in_evaluator_context(self):
+    provider = CapturingProvider(
+        '{"resolved":false,"reason":"失败","next_step":"重试"}'
+    )
+    trace = [ToolTraceEntry("search", {"query": "x"}, "z" * 250, False)]
+
+    CompletionEvaluator(provider, max_trace_output_chars=200).evaluate(
+        "查询", trace, "完成"
+    )
+
+    context = provider.messages[1]["content"]
+    self.assertIn("z" * 200, context)
+    self.assertNotIn("z" * 201, context)
+
 def test_failed_tool_success_claim_is_rejected_by_evaluator(self):
     class ContradictionProvider(FakeProvider):
         def __init__(self):
