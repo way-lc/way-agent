@@ -413,14 +413,36 @@ class AgentBehaviorTest(unittest.TestCase):
 
         history = agent.get_history()
         self.assertEqual([item["role"] for item in history], ["user", "assistant"])
+        user_entry, assistant_entry = history
+        self.assertEqual(set(user_entry), {"role", "content", "timestamp"})
+        self.assertEqual(
+            {key: value for key, value in user_entry.items() if key != "timestamp"},
+            {"role": "user", "content": "上海天气如何"},
+        )
         expected_records = [{
             "name": "search",
             "output": "上海天气：有雨",
             "is_error": False,
         }]
+        self.assertEqual(
+            set(assistant_entry),
+            {"role", "content", "timestamp", "tools"},
+        )
+        self.assertEqual(
+            {
+                key: value
+                for key, value in assistant_entry.items()
+                if key != "timestamp"
+            },
+            {
+                "role": "assistant",
+                "content": "上海今天有雨。",
+                "tools": expected_records,
+            },
+        )
         records = agent.get_last_tool_records()
         self.assertEqual(records, expected_records)
-        self.assertEqual(history[-1]["tools"], expected_records)
+        self.assertEqual(assistant_entry["tools"], expected_records)
 
         persisted_records = json.dumps(records, ensure_ascii=False)
         persisted_history = json.dumps(history, ensure_ascii=False)
