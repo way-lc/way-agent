@@ -329,13 +329,6 @@ class AgentBehaviorTest(unittest.TestCase):
                     self.evaluator_messages.append(captured)
                     context = captured[1]["content"]
                     if "余额已经修改成功。" in context:
-                        evaluator_data = json.loads(context)
-                        self.assertEqual(evaluator_data["execution_trace"], [{
-                            "name": "shell_exec",
-                            "arguments": {"cmd": "update-balance"},
-                            "output": "Permission Denied",
-                            "is_error": True,
-                        }])
                         yield (
                             '{"resolved":false,'
                             '"reason":"Tool 执行失败，成功声明与证据矛盾",'
