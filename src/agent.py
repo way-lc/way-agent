@@ -51,6 +51,7 @@ from llm_provider import (
     get_user_data_dir,
 )
 from baidu_search_tool import baidu_search
+from completion_evaluator import CompletionEvaluator, ToolTraceEntry
 from date_context_tool import normalize_iso8601, now_iso8601
 from shell_exec_tool import shell_exec
 from skill_registry import SkillRegistry
@@ -279,6 +280,14 @@ def extract_tools(text: str) -> List[Dict[str, str]]:
 def extract_actions(text: str) -> List[Dict[str, str]]:
     """Deprecated legacy compatibility delegate; use extract_tools instead."""
     return extract_tools(text)
+
+
+def _parse_tool_arguments(body: str) -> Dict[str, object]:
+    try:
+        value = json.loads(body)
+    except (TypeError, json.JSONDecodeError):
+        return {"raw": str(body or "")}
+    return value if isinstance(value, dict) else {"raw": value}
 
 
 class StreamDisplayFilter:
@@ -718,9 +727,16 @@ class InnerLoop:
       3. 有 Tool：逐个执行，把结果写回 context 后继续下一 step
     """
 
-    def __init__(self, provider: LLMProvider, executor: ToolExecutor, max_steps: int = MAX_INNER_STEPS):
+    def __init__(
+        self,
+        provider: LLMProvider,
+        executor: ToolExecutor,
+        evaluator: Optional[CompletionEvaluator] = None,
+        max_steps: int = MAX_INNER_STEPS,
+    ):
         self.provider = provider
         self.executor = executor
+        self.evaluator = evaluator or CompletionEvaluator(provider)
         self.max_steps = max_steps
         self.backend_name = "native"
         self._last_tool_records: List[Dict[str, object]] = []
@@ -730,6 +746,7 @@ class InnerLoop:
         messages: List[Dict[str, str]],
         on_chunk: callable = None,
         on_step_event: callable = None,
+        user_goal: str = "",
     ) -> Tuple[str, List[str]]:
         """
         执行 InnerLoop。
@@ -744,7 +761,11 @@ class InnerLoop:
             - final_reply: 去掉 think 块和 tool 块后的最终纯文本回复
             - step_logs  : 每步的调试日志（开发模式显示）
         """
-        stream = self.stream(messages, on_step_event=on_step_event)
+        stream = self.stream(
+            messages,
+            on_step_event=on_step_event,
+            user_goal=user_goal,
+        )
         try:
             while True:
                 chunk = next(stream)
@@ -758,15 +779,18 @@ class InnerLoop:
         messages: List[Dict[str, str]],
         on_step_event: callable = None,
         required_skill: Optional[str] = None,
+        user_goal: str = "",
     ) -> Generator[str, None, Tuple[str, List[str]]]:
         """
         Streaming InnerLoop powered by the native outer/inner loop.
 
-        Yields user-visible chunks as soon as they are generated and returns
-        (final_reply, step_logs) when the loop finishes.
+        Buffers each candidate until quality control approves it, then yields the
+        completed user-visible reply and returns (final_reply, step_logs).
         """
         context_messages = list(messages)
+        user_goal = user_goal or self._derive_user_goal(context_messages)
         step_logs: List[str] = []
+        tool_trace: List[ToolTraceEntry] = []
         last_reply_without_tools = ""
         empty_reply_retries = 0
         awaiting_skill_execution = bool(required_skill)
@@ -780,17 +804,9 @@ class InnerLoop:
                 on_step_event(f"Step {step}/{self.max_steps} — 正在推理…")
 
             raw_chunks: List[str] = []
-            display_filter = StreamDisplayFilter()
-            defer_visible_output = awaiting_skill_execution
             try:
                 for chunk in self.provider.generate(context_messages):
                     raw_chunks.append(chunk)
-                    display_chunk = display_filter.feed(chunk)
-                    if display_chunk and not defer_visible_output:
-                        yield display_chunk
-                tail = display_filter.close()
-                if tail and not defer_visible_output:
-                    yield tail
             except Exception as e:
                 step_logs.append(f"[Step {step}] LLM 错误: {e}")
                 raise AgentGenerationError(f"生成出错：{e}", step_logs) from e
@@ -902,7 +918,30 @@ class InnerLoop:
                         {"role": "user", "content": self._build_empty_reply_feedback()},
                     ])
                     continue
+                if on_step_event:
+                    on_step_event(f"Step {step}/{self.max_steps} — 正在评估任务是否完成…")
+                verdict = self.evaluator.evaluate(user_goal, tool_trace, reply_without_tools)
+                step_logs.append(
+                    f"[Step {step}] Evaluator resolved={verdict.resolved} "
+                    f"reason={verdict.reason[:160]}"
+                )
+                if not verdict.resolved:
+                    if on_step_event:
+                        on_step_event(f"Step {step}/{self.max_steps} — 任务未完成，继续推理…")
+                    context_messages.extend([
+                        {
+                            "role": "assistant",
+                            "content": reply_without_tools or "(empty response)",
+                        },
+                        {
+                            "role": "user",
+                            "content": self._build_evaluator_feedback(verdict),
+                        },
+                    ])
+                    continue
                 step_logs.append(f"[Step {step}] 无 Tool，InnerLoop 退出")
+                if reply_without_tools:
+                    yield reply_without_tools
                 return reply_without_tools, step_logs
 
             if on_step_event:
@@ -912,8 +951,15 @@ class InnerLoop:
             tool_context_parts: List[str] = []
             for tool in tools:
                 name = tool["name"]
+                arguments = _parse_tool_arguments(tool["body"])
                 result = self.executor.execute(name, tool["body"])
                 tool_context_parts.append(result.to_context_str())
+                tool_trace.append(ToolTraceEntry(
+                    name=name,
+                    arguments=arguments,
+                    output=result.output,
+                    is_error=result.is_error,
+                ))
                 self._last_tool_records.append({
                     "name": name,
                     "output": result.output,
@@ -965,6 +1011,13 @@ class InnerLoop:
         return self.get_last_tool_records()
 
     @staticmethod
+    def _derive_user_goal(messages: List[Dict[str, str]]) -> str:
+        for message in reversed(messages):
+            if message.get("role") == "user":
+                return str(message.get("content", ""))
+        return ""
+
+    @staticmethod
     def _build_tool_feedback(tool_context_parts: List[str]) -> str:
         return (
             "\n\n".join(tool_context_parts)
@@ -982,6 +1035,15 @@ class InnerLoop:
             "- 已知信息直接回答；\n"
             "- 如果 Tool 失败，使用明显不同的参数重试，避免重复相同调用；\n"
             "- 如果仍无法获取部分信息，说明限制并回答其他已知部分。"
+        )
+
+    @staticmethod
+    def _build_evaluator_feedback(verdict) -> str:
+        return (
+            "独立质检判断当前任务尚未真正完成，上一轮回复不能作为最终答案。\n"
+            f"原因：{verdict.reason or '缺少可验证的完成证据'}\n"
+            f"下一步：{verdict.next_step or '重新检查原始问题，并调用完成任务所需的 Tool'}\n"
+            "请继续推理；需要外部信息或实际操作时，立即使用正式 Tool 标签调用工具。"
         )
 
     @staticmethod
@@ -1067,14 +1129,24 @@ class Agent:
       - 无 Tool 时退出，返回最终回复
     """
 
-    def __init__(self, provider: LLMProvider, max_history: int = 20):
+    def __init__(
+        self,
+        provider: LLMProvider,
+        max_history: int = 20,
+        completion_evaluator: Optional[CompletionEvaluator] = None,
+    ):
         self.provider = provider
         self.max_history = max_history
         self._history: List[Dict[str, object]] = []
         self._round_count: int = 0
         self._skill_registry = SkillRegistry()
         self._executor = ToolExecutor(provider, skill_registry=self._skill_registry)
-        self._inner_loop = InnerLoop(provider, self._executor)
+        self._completion_evaluator = completion_evaluator or CompletionEvaluator(provider)
+        self._inner_loop = InnerLoop(
+            provider,
+            self._executor,
+            evaluator=self._completion_evaluator,
+        )
         # 开发模式下保留 step_logs 供调试
         self._last_step_logs: List[str] = []
         self._pending_final_reply: Optional[str] = None
@@ -1200,6 +1272,7 @@ class Agent:
                 messages,
                 on_step_event=on_step_event,
                 required_skill=required_skill,
+                user_goal=user_input,
             )
         except AgentGenerationError as e:
             self._last_step_logs = e.step_logs

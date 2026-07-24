@@ -15,6 +15,7 @@ from agent import (
     StreamDisplayFilter,
     extract_tools,
 )
+from completion_evaluator import EVALUATOR_SYSTEM_PROMPT
 from llm_provider import LLMProvider
 
 
@@ -48,8 +49,13 @@ class FakeProvider(LLMProvider):
     def __init__(self, responses):
         self.responses = list(responses)
         self.calls = 0
+        self.evaluator_calls = 0
 
     def generate(self, messages, **kwargs):
+        if messages and messages[0].get("content") == EVALUATOR_SYSTEM_PROMPT:
+            self.evaluator_calls += 1
+            yield '{"resolved":true,"reason":"测试默认通过","next_step":""}'
+            return
         response = self.responses[self.calls]
         self.calls += 1
         if isinstance(response, Exception):
@@ -204,7 +210,7 @@ class AgentBehaviorTest(unittest.TestCase):
         displayed = "".join(agent.stream_chat("普通问题"))
         final = agent.commit("普通问题", displayed)
 
-        self.assertEqual(displayed, "文件服务已启动。\n\n")
+        self.assertEqual(displayed, "文件服务已启动。")
         self.assertEqual(final, "文件服务已启动。")
         self.assertNotIn("历史 Tool 执行记录", agent.get_history()[-1]["content"])
 
@@ -269,15 +275,58 @@ class AgentBehaviorTest(unittest.TestCase):
         self.assertEqual(agent._inner_loop.backend_name, "native")
         self.assertFalse(hasattr(agent._inner_loop, "graph"))
 
-    def test_stream_chat_yields_first_chunk_before_full_response_is_consumed(self):
-        agent = Agent(FakeProvider([["Hel", "lo"]]))
+    def test_stream_chat_buffers_candidate_until_evaluator_approval(self):
+        provider = FakeProvider([["Hel", "lo"]])
+        agent = Agent(provider)
 
         stream = agent.stream_chat("hi")
-
-        self.assertEqual(next(stream), "Hel")
-        self.assertEqual(next(stream), "lo")
+        self.assertEqual(next(stream), "Hello")
+        self.assertEqual(provider.evaluator_calls, 1)
         with self.assertRaises(StopIteration):
             next(stream)
+
+    def test_greeting_exits_only_after_evaluator_approval(self):
+        provider = FakeProvider([["你好，很高兴见到你。"]])
+        agent = Agent(provider)
+
+        displayed = "".join(agent.stream_chat("你好"))
+        final = agent.commit("你好", displayed)
+
+        self.assertEqual(final, "你好，很高兴见到你。")
+        self.assertEqual(provider.calls, 1)
+        self.assertEqual(provider.evaluator_calls, 1)
+
+    def test_unresolved_candidate_is_hidden_then_main_model_calls_tool(self):
+        class EvaluatorAwareProvider(FakeProvider):
+            def __init__(self):
+                super().__init__([
+                    ["上海今天晴，35°C。"],
+                    ['<tool name="search">{"query":"上海天气"}</tool>'],
+                    ["搜索结果显示上海今天有雨，最高30°C。"],
+                ])
+                self.verdicts = [
+                    '{"resolved":false,"reason":"没有搜索证据","next_step":"调用 search"}',
+                    '{"resolved":true,"reason":"已根据搜索结果回答","next_step":""}',
+                ]
+
+            def generate(self, messages, **kwargs):
+                if messages and messages[0].get("content") == EVALUATOR_SYSTEM_PROMPT:
+                    self.evaluator_calls += 1
+                    yield self.verdicts.pop(0)
+                    return
+                yield from super().generate(messages, **kwargs)
+
+        provider = EvaluatorAwareProvider()
+        agent = Agent(provider)
+        agent._executor.search_func = lambda query, max_results=5: "上海天气：有雨，最高30°C"
+
+        displayed = "".join(agent.stream_chat("今天上海天气如何"))
+        final = agent.commit("今天上海天气如何", displayed)
+
+        self.assertEqual(displayed, "搜索结果显示上海今天有雨，最高30°C。")
+        self.assertNotIn("35°C", displayed)
+        self.assertEqual(final, displayed)
+        self.assertEqual([item["name"] for item in agent.get_last_tool_records()], ["search"])
 
     def test_commit_returns_clean_reply_without_think_blocks(self):
         agent = Agent(FakeProvider([["hello ", "<think>secret</think>", " world"]]))
@@ -318,7 +367,13 @@ class AgentBehaviorTest(unittest.TestCase):
         self.assertIn(f"Step 1/{max_steps} — 正在推理", events[0])
         self.assertIn(f"Step 1/{max_steps} — 正在执行 Tool: think", events)
         self.assertIn(f"Step 1/{max_steps} — Tool think 执行完成", events)
-        self.assertIn(f"Step 2/{max_steps} — 正在推理", events[-1])
+        self.assertTrue(any(
+            f"Step 2/{max_steps} — 正在推理" in event for event in events
+        ))
+        self.assertTrue(any(
+            f"Step 2/{max_steps} — 正在评估任务是否完成" in event
+            for event in events
+        ))
 
     def test_tool_only_turn_does_not_commit_internal_placeholder(self):
         provider = FakeProvider([
