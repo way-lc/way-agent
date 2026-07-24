@@ -320,17 +320,45 @@ class AgentBehaviorTest(unittest.TestCase):
                     ["余额已经修改成功。"],
                     ["余额修改失败：Permission Denied。"],
                 ])
-                self.verdicts = [
-                    '{"resolved":false,"reason":"Tool 执行失败，成功声明与证据矛盾",'
-                    '"next_step":"根据失败结果如实回复"}',
-                    '{"resolved":true,"reason":"已如实说明失败",'
-                    '"next_step":""}',
-                ]
+                self.evaluator_messages = []
 
             def generate(self, messages, **kwargs):
                 if messages and messages[0].get("content") == EVALUATOR_SYSTEM_PROMPT:
                     self.evaluator_calls += 1
-                    yield self.verdicts.pop(0)
+                    captured = [dict(item) for item in messages]
+                    self.evaluator_messages.append(captured)
+                    context = captured[1]["content"]
+                    if "余额已经修改成功。" in context:
+                        required_evidence = (
+                            "shell_exec",
+                            "Error",
+                            "Permission Denied",
+                            '"cmd": "update-balance"',
+                        )
+                        missing_evidence = [
+                            evidence
+                            for evidence in required_evidence
+                            if evidence not in context
+                        ]
+                        if missing_evidence:
+                            raise AssertionError(
+                                "Evaluator context missing: "
+                                + ", ".join(missing_evidence)
+                            )
+                        yield (
+                            '{"resolved":false,'
+                            '"reason":"Tool 执行失败，成功声明与证据矛盾",'
+                            '"next_step":"根据失败结果如实回复"}'
+                        )
+                    elif "余额修改失败：Permission Denied。" in context:
+                        yield (
+                            '{"resolved":true,"reason":"已如实说明失败",'
+                            '"next_step":""}'
+                        )
+                    else:
+                        raise AssertionError(
+                            "Evaluator received an unexpected candidate context"
+                        )
                     return
                 yield from super().generate(messages, **kwargs)
 
@@ -346,33 +374,66 @@ class AgentBehaviorTest(unittest.TestCase):
         self.assertEqual(final, "余额修改失败：Permission Denied。")
         self.assertNotIn("修改成功", displayed)
         self.assertTrue(agent.get_last_tool_records()[0]["is_error"])
+        self.assertEqual(len(provider.evaluator_messages), 2)
+        first_context = provider.evaluator_messages[0][1]["content"]
+        self.assertIn("余额已经修改成功。", first_context)
+        self.assertIn("shell_exec", first_context)
+        self.assertIn("Error", first_context)
+        self.assertIn("Permission Denied", first_context)
+        self.assertIn('"cmd": "update-balance"', first_context)
 
     def test_evaluator_messages_never_enter_history_or_tool_records(self):
         class RecordingProvider(FakeProvider):
             def __init__(self):
-                super().__init__([["你好，很高兴见到你。"]])
+                super().__init__([
+                    ['<tool name="search">{"query":"上海天气"}</tool>'],
+                    ["上海今天有雨。"],
+                ])
                 self.evaluator_messages = []
+                self.verdict_reason = "真实搜索证据已支持回答"
+                self.verdict_next_step = "无需继续调用工具"
 
             def generate(self, messages, **kwargs):
                 if messages and messages[0].get("content") == EVALUATOR_SYSTEM_PROMPT:
                     self.evaluator_calls += 1
                     self.evaluator_messages.append([dict(item) for item in messages])
-                    yield '{"resolved":true,"reason":"已回应问候","next_step":""}'
+                    yield json.dumps({
+                        "resolved": True,
+                        "reason": self.verdict_reason,
+                        "next_step": self.verdict_next_step,
+                    }, ensure_ascii=False)
                     return
                 yield from super().generate(messages, **kwargs)
 
         provider = RecordingProvider()
         agent = Agent(provider)
-        displayed = "".join(agent.stream_chat("你好"))
-        agent.commit("你好", displayed)
+        agent._executor.search_func = lambda query, max_results=5: "上海天气：有雨"
+        displayed = "".join(agent.stream_chat("上海天气如何"))
+        agent.commit("上海天气如何", displayed)
 
         history = agent.get_history()
         self.assertEqual([item["role"] for item in history], ["user", "assistant"])
-        self.assertNotIn("tools", history[-1])
-        persisted = json.dumps(history, ensure_ascii=False)
-        self.assertNotIn("Evaluator Context", persisted)
-        self.assertNotIn("已回应问候", persisted)
-        self.assertIn("Evaluator Context", provider.evaluator_messages[0][1]["content"])
+        expected_records = [{
+            "name": "search",
+            "output": "上海天气：有雨",
+            "is_error": False,
+        }]
+        records = agent.get_last_tool_records()
+        self.assertEqual(records, expected_records)
+        self.assertEqual(history[-1]["tools"], expected_records)
+
+        persisted_records = json.dumps(records, ensure_ascii=False)
+        persisted_history = json.dumps(history, ensure_ascii=False)
+        for persisted in (persisted_records, persisted_history):
+            self.assertNotIn("Evaluator Context", persisted)
+            self.assertNotIn(provider.verdict_reason, persisted)
+            self.assertNotIn(provider.verdict_next_step, persisted)
+            self.assertNotIn("next_step", persisted)
+
+        evaluator_context = provider.evaluator_messages[0][1]["content"]
+        self.assertIn("Evaluator Context", evaluator_context)
+        self.assertIn("search", evaluator_context)
+        self.assertIn("上海天气：有雨", evaluator_context)
 
     def test_unresolved_candidate_is_hidden_then_main_model_calls_tool(self):
         class EvaluatorAwareProvider(FakeProvider):
