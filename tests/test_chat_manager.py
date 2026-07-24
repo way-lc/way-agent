@@ -66,7 +66,12 @@ class ChatManagerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             manager = ChatManager(conversation_dir=tmpdir)
             manager.create_conversation()
-            tools = [{"name": "search", "output": "搜索结果", "is_error": False}]
+            tools = [{
+                "name": "search",
+                "arguments": {"query": "上海天气", "max_results": 5},
+                "output": "搜索结果",
+                "is_error": False,
+            }]
 
             manager.add_message("assistant", "最终回复", model="fake", tools=tools)
 

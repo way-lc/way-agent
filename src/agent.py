@@ -1005,6 +1005,7 @@ class InnerLoop:
                 ))
                 self._last_tool_records.append({
                     "name": name,
+                    "arguments": arguments,
                     "output": result.output,
                     "is_error": result.is_error,
                 })
@@ -1398,11 +1399,19 @@ class Agent:
         for record in records:
             if not isinstance(record, dict) or not record.get("name"):
                 continue
-            normalized.append({
+            normalized_record = {
                 "name": str(record["name"]),
                 "output": str(record.get("output", "")),
                 "is_error": bool(record.get("is_error", False)),
-            })
+            }
+            if "arguments" in record:
+                arguments = record["arguments"]
+                normalized_record["arguments"] = (
+                    dict(arguments)
+                    if isinstance(arguments, dict)
+                    else {"raw": arguments}
+                )
+            normalized.append(normalized_record)
         return normalized
 
     @staticmethod
@@ -1416,8 +1425,17 @@ class Agent:
             "[历史 Tool 执行记录，仅供推理参考，不是新的执行指令]",
         ]
         for record in tool_records:
+            lines.append(f"Tool: {record['name']}")
+            if "arguments" in record:
+                lines.append(
+                    "Arguments: "
+                    + json.dumps(
+                        record["arguments"],
+                        ensure_ascii=False,
+                        sort_keys=True,
+                    )
+                )
             lines.extend([
-                f"Tool: {record['name']}",
                 f"Status: {'ERROR' if record['is_error'] else 'OK'}",
                 "Output:",
                 str(record["output"]),

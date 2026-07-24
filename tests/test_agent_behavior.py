@@ -407,6 +407,7 @@ class AgentBehaviorTest(unittest.TestCase):
         )
         expected_records = [{
             "name": "search",
+            "arguments": {"query": "上海天气"},
             "output": "上海天气：有雨",
             "is_error": False,
         }]
@@ -986,6 +987,7 @@ class AgentBehaviorTest(unittest.TestCase):
         self.assertEqual(assistant["tools"], [
             {
                 "name": "search",
+                "arguments": {"query": "上海天气"},
                 "output": "搜索结果: 上海晴 28°C",
                 "is_error": False,
             }
@@ -1007,6 +1009,7 @@ class AgentBehaviorTest(unittest.TestCase):
                 "tools": [
                     {
                         "name": "search",
+                        "arguments": {"query": "上海天气", "max_results": 5},
                         "output": "搜索结果: 上海晴 28°C",
                         "is_error": False,
                     }
@@ -1024,6 +1027,10 @@ class AgentBehaviorTest(unittest.TestCase):
         self.assertNotIn("消息时间:", previous_assistant["content"])
         self.assertIn("上海今天晴。", previous_assistant["content"])
         self.assertIn("Tool: search", previous_assistant["content"])
+        self.assertIn(
+            'Arguments: {"max_results": 5, "query": "上海天气"}',
+            previous_assistant["content"],
+        )
         self.assertIn("搜索结果: 上海晴 28°C", previous_assistant["content"])
         self.assertNotIn("tools", previous_assistant)
         self.assertIn("消息时间: 2026-07-22T10:15:30+08:00", messages[-1]["content"])
