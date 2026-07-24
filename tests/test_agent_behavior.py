@@ -1,5 +1,6 @@
-import os
 import inspect
+import json
+import os
 import tempfile
 import unittest
 
@@ -310,6 +311,68 @@ class AgentBehaviorTest(unittest.TestCase):
         self.assertEqual(final, "你好，很高兴见到你。")
         self.assertEqual(provider.calls, 1)
         self.assertEqual(provider.evaluator_calls, 1)
+
+    def test_failed_tool_success_claim_is_rejected_by_evaluator(self):
+        class ContradictionProvider(FakeProvider):
+            def __init__(self):
+                super().__init__([
+                    ['<tool name="shell_exec">{"cmd":"update-balance"}</tool>'],
+                    ["余额已经修改成功。"],
+                    ["余额修改失败：Permission Denied。"],
+                ])
+                self.verdicts = [
+                    '{"resolved":false,"reason":"Tool 执行失败，成功声明与证据矛盾",'
+                    '"next_step":"根据失败结果如实回复"}',
+                    '{"resolved":true,"reason":"已如实说明失败",'
+                    '"next_step":""}',
+                ]
+
+            def generate(self, messages, **kwargs):
+                if messages and messages[0].get("content") == EVALUATOR_SYSTEM_PROMPT:
+                    self.evaluator_calls += 1
+                    yield self.verdicts.pop(0)
+                    return
+                yield from super().generate(messages, **kwargs)
+
+        provider = ContradictionProvider()
+        agent = Agent(provider)
+        agent._executor.shell_exec_func = lambda **kwargs: (_ for _ in ()).throw(
+            PermissionError("Permission Denied")
+        )
+
+        displayed = "".join(agent.stream_chat("把余额修改为100"))
+        final = agent.commit("把余额修改为100", displayed)
+
+        self.assertEqual(final, "余额修改失败：Permission Denied。")
+        self.assertNotIn("修改成功", displayed)
+        self.assertTrue(agent.get_last_tool_records()[0]["is_error"])
+
+    def test_evaluator_messages_never_enter_history_or_tool_records(self):
+        class RecordingProvider(FakeProvider):
+            def __init__(self):
+                super().__init__([["你好，很高兴见到你。"]])
+                self.evaluator_messages = []
+
+            def generate(self, messages, **kwargs):
+                if messages and messages[0].get("content") == EVALUATOR_SYSTEM_PROMPT:
+                    self.evaluator_calls += 1
+                    self.evaluator_messages.append([dict(item) for item in messages])
+                    yield '{"resolved":true,"reason":"已回应问候","next_step":""}'
+                    return
+                yield from super().generate(messages, **kwargs)
+
+        provider = RecordingProvider()
+        agent = Agent(provider)
+        displayed = "".join(agent.stream_chat("你好"))
+        agent.commit("你好", displayed)
+
+        history = agent.get_history()
+        self.assertEqual([item["role"] for item in history], ["user", "assistant"])
+        self.assertNotIn("tools", history[-1])
+        persisted = json.dumps(history, ensure_ascii=False)
+        self.assertNotIn("Evaluator Context", persisted)
+        self.assertNotIn("已回应问候", persisted)
+        self.assertIn("Evaluator Context", provider.evaluator_messages[0][1]["content"])
 
     def test_unresolved_candidate_is_hidden_then_main_model_calls_tool(self):
         class EvaluatorAwareProvider(FakeProvider):

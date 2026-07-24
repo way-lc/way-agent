@@ -75,3 +75,33 @@ class CompletionEvaluatorTest(unittest.TestCase):
         )
         with self.assertRaises(EvaluationError):
             CompletionEvaluator(provider).evaluate("你好", [], "你好！")
+
+    def test_provider_failure_is_wrapped_as_evaluation_error(self):
+        provider = CapturingProvider(RuntimeError("network down"))
+        with self.assertRaisesRegex(EvaluationError, "Evaluator provider failed"):
+            CompletionEvaluator(provider).evaluate("你好", [], "你好！")
+
+    def test_rejects_invalid_json_and_missing_fields(self):
+        for response in (
+            "not-json",
+            '{"resolved":true,"reason":"missing next step"}',
+        ):
+            with self.subTest(response=response):
+                with self.assertRaises(EvaluationError):
+                    CompletionEvaluator(CapturingProvider(response)).evaluate(
+                        "你好", [], "你好！"
+                    )
+
+    def test_trace_output_is_bounded_in_evaluator_context(self):
+        provider = CapturingProvider(
+            '{"resolved":false,"reason":"失败","next_step":"重试"}'
+        )
+        trace = [ToolTraceEntry("search", {"query": "x"}, "z" * 250, False)]
+
+        CompletionEvaluator(provider, max_trace_output_chars=200).evaluate(
+            "查询", trace, "完成"
+        )
+
+        context = provider.messages[1]["content"]
+        self.assertIn("z" * 200, context)
+        self.assertNotIn("z" * 201, context)
