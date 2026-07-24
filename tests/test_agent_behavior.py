@@ -501,12 +501,80 @@ class AgentBehaviorTest(unittest.TestCase):
                     return
                 yield from super().generate(messages, **kwargs)
 
-        agent = Agent(BrokenEvaluatorProvider())
+        provider = BrokenEvaluatorProvider()
+        agent = Agent(provider)
         displayed = "".join(agent.stream_chat("完成任务"))
         final = agent.commit("完成任务", displayed)
 
         self.assertEqual(final, "任务完成状态质检失败，未返回未经验证的回复，请稍后重试。")
         self.assertNotIn("候选", displayed)
+        self.assertEqual(provider.calls, 2)
+        self.assertEqual(provider.evaluator_calls, 2)
+
+    def test_successful_unresolved_verdict_resets_evaluator_failure_count(self):
+        class IntermittentEvaluatorProvider(FakeProvider):
+            def __init__(self):
+                super().__init__([["候选一"], ["候选二"], ["候选三"], ["批准候选"]])
+                self.verdicts = [
+                    "not-json",
+                    '{"resolved":false,"reason":"继续处理","next_step":"继续"}',
+                    "not-json",
+                    '{"resolved":true,"reason":"任务完成","next_step":""}',
+                ]
+
+            def generate(self, messages, **kwargs):
+                if messages and messages[0].get("content") == EVALUATOR_SYSTEM_PROMPT:
+                    self.evaluator_calls += 1
+                    yield self.verdicts.pop(0)
+                    return
+                yield from super().generate(messages, **kwargs)
+
+        provider = IntermittentEvaluatorProvider()
+        agent = Agent(provider)
+
+        displayed = "".join(agent.stream_chat("完成任务"))
+        final = agent.commit("完成任务", displayed)
+
+        self.assertEqual(displayed, "批准候选")
+        self.assertEqual(final, "批准候选")
+        self.assertEqual(provider.calls, 4)
+        self.assertEqual(provider.evaluator_calls, 4)
+
+    def test_required_skill_uses_skill_fallback_after_two_evaluator_failures(self):
+        class BrokenEvaluatorProvider(FakeProvider):
+            def __init__(self):
+                super().__init__([["候选一"], ["候选二"]])
+
+            def generate(self, messages, **kwargs):
+                if messages and messages[0].get("content") == EVALUATOR_SYSTEM_PROMPT:
+                    self.evaluator_calls += 1
+                    yield "not-json"
+                    return
+                yield from super().generate(messages, **kwargs)
+
+        provider = BrokenEvaluatorProvider()
+        loop = InnerLoop(provider, ToolExecutor(provider), max_steps=3)
+        stream = loop.stream(
+            [{"role": "user", "content": "执行任务"}],
+            required_skill="file_server",
+            user_goal="执行任务",
+        )
+
+        chunks = []
+        try:
+            while True:
+                chunks.append(next(stream))
+        except StopIteration as done:
+            final, _ = done.value
+
+        self.assertEqual(chunks, [])
+        self.assertEqual(
+            final,
+            "Skill 说明已加载，但模型没有调用具体 Tool，任务尚未执行。请重试或补充执行参数。",
+        )
+        self.assertNotIn("候选", final)
+        self.assertEqual(provider.calls, 2)
+        self.assertEqual(provider.evaluator_calls, 2)
 
     def test_valid_unresolved_verdicts_hit_step_limit_without_leaking_candidate(self):
         class AlwaysUnresolvedProvider(FakeProvider):

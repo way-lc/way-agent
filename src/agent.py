@@ -836,6 +836,8 @@ class InnerLoop:
                         f"{MAX_CONSECUTIVE_EVALUATOR_FAILURES}: {exc}"
                     )
                     if consecutive_evaluator_failures >= MAX_CONSECUTIVE_EVALUATOR_FAILURES:
+                        if awaiting_skill_execution:
+                            return SKILL_NOT_EXECUTED_FALLBACK, step_logs
                         return EVALUATOR_FAILURE_FALLBACK, step_logs
                     context_messages.extend([
                         {
