@@ -12,6 +12,7 @@ from agent import (
     ToolExecutor,
     Agent,
     AgentGenerationError,
+    InnerLoop,
     StreamDisplayFilter,
     extract_tools,
 )
@@ -488,7 +489,53 @@ class AgentBehaviorTest(unittest.TestCase):
             for event in events
         ))
 
-    def test_tool_only_turn_does_not_commit_internal_placeholder(self):
+    def test_two_consecutive_evaluator_failures_return_safe_fallback(self):
+        class BrokenEvaluatorProvider(FakeProvider):
+            def __init__(self):
+                super().__init__([["候选一"], ["候选二"]])
+
+            def generate(self, messages, **kwargs):
+                if messages and messages[0].get("content") == EVALUATOR_SYSTEM_PROMPT:
+                    self.evaluator_calls += 1
+                    yield "not-json"
+                    return
+                yield from super().generate(messages, **kwargs)
+
+        agent = Agent(BrokenEvaluatorProvider())
+        displayed = "".join(agent.stream_chat("完成任务"))
+        final = agent.commit("完成任务", displayed)
+
+        self.assertEqual(final, "任务完成状态质检失败，未返回未经验证的回复，请稍后重试。")
+        self.assertNotIn("候选", displayed)
+
+    def test_valid_unresolved_verdicts_hit_step_limit_without_leaking_candidate(self):
+        class AlwaysUnresolvedProvider(FakeProvider):
+            def __init__(self):
+                super().__init__([[f"候选{i}"] for i in range(3)])
+
+            def generate(self, messages, **kwargs):
+                if messages and messages[0].get("content") == EVALUATOR_SYSTEM_PROMPT:
+                    self.evaluator_calls += 1
+                    yield '{"resolved":false,"reason":"未完成","next_step":"继续"}'
+                    return
+                yield from super().generate(messages, **kwargs)
+
+        provider = AlwaysUnresolvedProvider()
+        executor = ToolExecutor(provider)
+        loop = InnerLoop(provider, executor, max_steps=3)
+        stream = loop.stream([{"role": "user", "content": "完成任务"}], user_goal="完成任务")
+
+        chunks = []
+        try:
+            while True:
+                chunks.append(next(stream))
+        except StopIteration as done:
+            final, _ = done.value
+
+        self.assertEqual(chunks, [])
+        self.assertEqual(final, "任务尚未得到可验证的完成结果，请稍后重试或补充信息。")
+
+    def test_tool_only_step_limit_uses_unresolved_fallback(self):
         provider = FakeProvider([
             ['<tool name="think">{"content": "internal 1"}</tool>'],
             ['<tool name="think">{"content": "internal 2"}</tool>'],
@@ -499,9 +546,8 @@ class AgentBehaviorTest(unittest.TestCase):
         displayed = "".join(agent.stream_chat("keep using tools"))
         final = agent.commit("keep using tools", displayed)
 
-        self.assertNotEqual(final, "(tool step)")
-        self.assertNotEqual(final, "")
-        self.assertIn("工具调用", final)
+        self.assertEqual(final, "任务尚未得到可验证的完成结果，请稍后重试或补充信息。")
+        self.assertEqual(displayed, "")
         self.assertEqual(agent.get_history()[-1]["content"], final)
 
     def test_generation_error_is_raised_without_pending_reply(self):

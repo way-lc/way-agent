@@ -51,7 +51,7 @@ from llm_provider import (
     get_user_data_dir,
 )
 from baidu_search_tool import baidu_search
-from completion_evaluator import CompletionEvaluator, ToolTraceEntry
+from completion_evaluator import CompletionEvaluator, EvaluationError, ToolTraceEntry
 from date_context_tool import normalize_iso8601, now_iso8601
 from shell_exec_tool import shell_exec
 from skill_registry import SkillRegistry
@@ -65,9 +65,12 @@ MAX_INNER_STEPS = 10          # InnerLoop 最大 step 数，防止死循环
 MAX_EMPTY_REPLY_RETRIES = 2   # Tool 执行后模型空回复的恢复次数
 MAX_SKILL_EXECUTION_RETRIES = 2
 MAX_PROGRESS_REPLY_RETRIES = 2
+MAX_CONSECUTIVE_EVALUATOR_FAILURES = 2
 _MEMORY_TRIGGER = 5          # 每多少轮触发一次记忆提炼
 _SUMMARY_WINDOW = 20         # 提炼时取最近多少条消息
 TOOL_ONLY_FALLBACK = "工具调用已执行，但模型没有生成最终回答。请换个问法或稍后重试。"
+EVALUATOR_FAILURE_FALLBACK = "任务完成状态质检失败，未返回未经验证的回复，请稍后重试。"
+UNRESOLVED_TASK_FALLBACK = "任务尚未得到可验证的完成结果，请稍后重试或补充信息。"
 SKILL_NOT_EXECUTED_FALLBACK = (
     "Skill 说明已加载，但模型没有调用具体 Tool，任务尚未执行。请重试或补充执行参数。"
 )
@@ -791,12 +794,12 @@ class InnerLoop:
         user_goal = user_goal or self._derive_user_goal(context_messages)
         step_logs: List[str] = []
         tool_trace: List[ToolTraceEntry] = []
-        last_reply_without_tools = ""
         empty_reply_retries = 0
         awaiting_skill_execution = bool(required_skill)
         skill_execution_retries = 0
         pending_progress_tool: Optional[str] = None
         progress_reply_retries = 0
+        consecutive_evaluator_failures = 0
         self._last_tool_records = []
 
         for step in range(1, self.max_steps + 1):
@@ -815,12 +818,40 @@ class InnerLoop:
             step_logs.append(f"[Step {step}] raw_reply({len(raw_reply)}chars)")
             tools = extract_tools(raw_reply)
             reply_without_tools = strip_internal_blocks(raw_reply)
-            last_reply_without_tools = reply_without_tools
 
             if not tools:
                 if on_step_event:
                     on_step_event(f"Step {step}/{self.max_steps} — 正在评估任务是否完成…")
-                verdict = self.evaluator.evaluate(user_goal, tool_trace, reply_without_tools)
+                try:
+                    verdict = self.evaluator.evaluate(
+                        user_goal,
+                        tool_trace,
+                        reply_without_tools,
+                    )
+                except EvaluationError as exc:
+                    consecutive_evaluator_failures += 1
+                    step_logs.append(
+                        f"[Step {step}] Evaluator ERROR "
+                        f"{consecutive_evaluator_failures}/"
+                        f"{MAX_CONSECUTIVE_EVALUATOR_FAILURES}: {exc}"
+                    )
+                    if consecutive_evaluator_failures >= MAX_CONSECUTIVE_EVALUATOR_FAILURES:
+                        return EVALUATOR_FAILURE_FALLBACK, step_logs
+                    context_messages.extend([
+                        {
+                            "role": "assistant",
+                            "content": reply_without_tools or "(empty response)",
+                        },
+                        {
+                            "role": "user",
+                            "content": (
+                                "任务完成状态质检未能返回有效结果，当前回复不能提交。"
+                                "请重新检查原始任务，继续推理并在需要时调用具体 Tool。"
+                            ),
+                        },
+                    ])
+                    continue
+                consecutive_evaluator_failures = 0
                 step_logs.append(
                     f"[Step {step}] Evaluator resolved={verdict.resolved} "
                     f"reason={verdict.reason[:160]}"
@@ -1001,7 +1032,7 @@ class InnerLoop:
         step_logs.append(f"[Step {self.max_steps}] 达到最大步数，强制退出")
         if awaiting_skill_execution:
             return SKILL_NOT_EXECUTED_FALLBACK, step_logs
-        return last_reply_without_tools or TOOL_ONLY_FALLBACK, step_logs
+        return UNRESOLVED_TASK_FALLBACK, step_logs
 
     def get_last_tool_records(self) -> List[Dict[str, object]]:
         """Return a copy of all Tool results produced in the latest run."""
