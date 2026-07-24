@@ -282,6 +282,16 @@ class FakeProvider(LLMProvider):
 - [ ] **Step 2: Write greeting and unresolved-then-Tool integration tests**
 
 ```python
+def test_stream_chat_buffers_candidate_until_evaluator_approval(self):
+    provider = FakeProvider([["Hel", "lo"]])
+    agent = Agent(provider)
+
+    stream = agent.stream_chat("hi")
+    self.assertEqual(next(stream), "Hello")
+    self.assertEqual(provider.evaluator_calls, 1)
+    with self.assertRaises(StopIteration):
+        next(stream)
+
 def test_greeting_exits_only_after_evaluator_approval(self):
     provider = FakeProvider([["你好，很高兴见到你。"]])
     agent = Agent(provider)
@@ -326,12 +336,15 @@ def test_unresolved_candidate_is_hidden_then_main_model_calls_tool(self):
     self.assertEqual([item["name"] for item in agent.get_last_tool_records()], ["search"])
 ```
 
+Replace the previous `test_stream_chat_yields_first_chunk_before_full_response_is_consumed` expectation with the buffering test above. Buffering is an intentional contract change: no candidate token is user-visible before quality control approves the whole candidate.
+
 - [ ] **Step 3: Run the two integration tests and verify RED**
 
 Run:
 
 ```bash
 PYTHONPATH=tests python3 -m unittest \
+  tests.test_agent_behavior.AgentBehaviorTest.test_stream_chat_buffers_candidate_until_evaluator_approval \
   tests.test_agent_behavior.AgentBehaviorTest.test_greeting_exits_only_after_evaluator_approval \
   tests.test_agent_behavior.AgentBehaviorTest.test_unresolved_candidate_is_hidden_then_main_model_calls_tool
 ```
@@ -433,6 +446,7 @@ Run:
 
 ```bash
 PYTHONPATH=tests python3 -m unittest \
+  tests.test_agent_behavior.AgentBehaviorTest.test_stream_chat_buffers_candidate_until_evaluator_approval \
   tests.test_agent_behavior.AgentBehaviorTest.test_greeting_exits_only_after_evaluator_approval \
   tests.test_agent_behavior.AgentBehaviorTest.test_unresolved_candidate_is_hidden_then_main_model_calls_tool
 PYTHONPATH=tests python3 -m unittest tests.test_agent_behavior
