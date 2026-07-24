@@ -427,6 +427,7 @@ class AgentBehaviorTest(unittest.TestCase):
         for progress_reply in (
             "今天是 2026 年 7 月 23 日。杭州天气我来帮你查一下。",
             "正在查询杭州天气。",
+            "帮你查",
         ):
             with self.subTest(progress_reply=progress_reply):
                 provider = FakeProvider([
@@ -453,6 +454,39 @@ class AgentBehaviorTest(unittest.TestCase):
                 )
                 self.assertNotIn("我来帮你查一下", agent.get_history()[-1]["content"])
                 self.assertNotIn("正在查询", agent.get_history()[-1]["content"])
+
+    def test_generic_call_claim_must_emit_real_tool_before_finishing(self):
+        provider = FakeProvider([
+            ["调用"],
+            ['<tool name="search">{"query": "杭州天气 2026年7月23日"}</tool>'],
+            ["杭州晴，当前 32°C。"],
+        ])
+        agent = Agent(provider)
+        agent._executor.search_func = lambda query, max_results=5: (
+            "杭州天气：晴，32°C"
+        )
+
+        displayed = "".join(agent.stream_chat("查一下杭州天气"))
+        final = agent.commit("查一下杭州天气", displayed)
+
+        self.assertEqual(final, "杭州晴，当前 32°C。")
+        self.assertEqual(provider.calls, 3)
+        self.assertEqual(
+            [record["name"] for record in agent.get_last_tool_records()],
+            ["search"],
+        )
+        self.assertNotEqual(final, "调用")
+
+    def test_explanatory_help_search_text_is_not_treated_as_progress(self):
+        provider = FakeProvider([["这个函数可以帮你查。"]])
+        agent = Agent(provider)
+
+        displayed = "".join(agent.stream_chat("解释这个函数的用途"))
+        final = agent.commit("解释这个函数的用途", displayed)
+
+        self.assertEqual(final, "这个函数可以帮你查。")
+        self.assertEqual(provider.calls, 1)
+        self.assertEqual(agent.get_last_tool_records(), [])
 
     def test_execution_progress_reply_must_call_shell_exec_before_finishing(self):
         provider = FakeProvider([

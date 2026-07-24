@@ -71,6 +71,7 @@ SKILL_NOT_EXECUTED_FALLBACK = (
     "Skill 说明已加载，但模型没有调用具体 Tool，任务尚未执行。请重试或补充执行参数。"
 )
 _PREPARATORY_TOOLS = frozenset({"skill_load", "think"})
+_ANY_CONCRETE_TOOL = "__any_concrete_tool__"
 
 _TOOL_RE = re.compile(
     r"<tool\s+name\s*=\s*['\"](?P<name>\w+)['\"]\s*>\s*(?P<body>.*?)\s*</tool>",
@@ -91,8 +92,28 @@ _HISTORICAL_TOOL_CONTEXT_RE = re.compile(
 )
 _SKILL_RETRY_RE = re.compile(r"(?:再|重新|重试|继续|一次|确认|仍然|还是|无法)")
 _PROGRESS_TOOL_RULES = (
-    ("search", re.compile(r"(?:我来帮你查一下|正在查询)")),
-    ("shell_exec", re.compile(r"我准备执行")),
+    (
+        "search",
+        re.compile(
+            r"(?:(?:^|[。！？\n]|我来|让我|马上|立即|现在)\s*"
+            r"帮你查(?:一下)?\s*(?:[。！？\n]|$)|正在查询|"
+            r"(?:调用|使用)\s*(?:`?search`?|搜索工具|查询工具))",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "shell_exec",
+        re.compile(
+            r"(?:我准备执行|(?:调用|使用)\s*(?:`?shell_exec`?|命令行工具|命令工具|终端工具))",
+            re.IGNORECASE,
+        ),
+    ),
+)
+_GENERIC_TOOL_PROGRESS_RE = re.compile(
+    r"(?:^|[。！？\n])\s*"
+    r"(?:我(?:将|会|来|要|需要)?|现在|马上|立即|接下来|准备|正在)?\s*"
+    r"调用(?:一下)?(?:\s*(?:工具|tool))?\s*(?:[。！？]|$)",
+    re.IGNORECASE,
 )
 
 _OPENING_INVALID = 0
@@ -488,18 +509,8 @@ class ToolExecutor:
     TOOL_SPECS = (
         {
             "name": "search",
-            "description": "百度联网搜索。查询当天日期、天气、新闻、价格等实时信息时应优先使用。",
+            "description": "联网搜索，查询天气、新闻、股票等信息，存在未知信息时应优先使用该工具。",
             "params": '{"query": "搜索关键词", "max_results": 5}',
-        },
-        {
-            "name": "memory_add",
-            "description": "主动记忆信息。",
-            "params": '{"item": "要记住的内容"}',
-        },
-        {
-            "name": "think",
-            "description": "内部推理步骤，不展示给用户。",
-            "params": '{"content": "推理内容"}',
         },
         {
             "name": "shell_exec",
@@ -511,6 +522,16 @@ class ToolExecutor:
             "description": "加载 Skill 的详细工具说明。加载后按照说明继续调用具体 Tool。",
             "params": '{"skill": "skill_name"}',
         },
+        {
+            "name": "memory_add",
+            "description": "主动记忆信息。",
+            "params": '{"item": "要记住的内容"}',
+        },
+        {
+            "name": "think",
+            "description": "内部推理步骤，不展示给用户。",
+            "params": '{"content": "推理内容"}',
+        }
     )
 
     def __init__(
@@ -546,7 +567,7 @@ class ToolExecutor:
                 f"- `{spec['name']}`: {spec['description']} 参数: `{spec['params']}`"
             )
         lines.append("")
-        lines.append("普通回复无需使用 Tool。")
+        lines.append("任务完全完成后的回复无需使用 Tool。")
         return "\n".join(lines)
 
     def execute(self, name: str, body: str) -> ToolResult:
@@ -910,7 +931,14 @@ class InnerLoop:
                 elif name not in _PREPARATORY_TOOLS and not result.is_error:
                     awaiting_skill_execution = False
                     skill_execution_retries = 0
-                if name == pending_progress_tool and not result.is_error:
+                completed_pending_progress = (
+                    name == pending_progress_tool
+                    or (
+                        pending_progress_tool == _ANY_CONCRETE_TOOL
+                        and name not in _PREPARATORY_TOOLS
+                    )
+                )
+                if completed_pending_progress and not result.is_error:
                     pending_progress_tool = None
                     progress_reply_retries = 0
 
@@ -972,9 +1000,17 @@ class InnerLoop:
         for tool_name, pattern in _PROGRESS_TOOL_RULES:
             if pattern.search(reply or ""):
                 return tool_name
+        if _GENERIC_TOOL_PROGRESS_RE.search(reply or ""):
+            return _ANY_CONCRETE_TOOL
         return None
 
     def _has_successful_tool(self, tool_name: str) -> bool:
+        if tool_name == _ANY_CONCRETE_TOOL:
+            return any(
+                record.get("name") not in _PREPARATORY_TOOLS
+                and not record.get("is_error", False)
+                for record in self._last_tool_records
+            )
         return any(
             record.get("name") == tool_name and not record.get("is_error", False)
             for record in self._last_tool_records
@@ -985,6 +1021,18 @@ class InnerLoop:
         tool_name: str,
         tool_already_succeeded: bool = False,
     ) -> str:
+        if tool_name == _ANY_CONCRETE_TOOL:
+            if tool_already_succeeded:
+                return (
+                    "具体 Tool 已经执行成功。上一轮仍只是过程性回复，"
+                    "请立即根据已有 Tool 结果给出完整最终答案，不要再次声称要调用 Tool。"
+                )
+            return (
+                "上一轮声称要调用 Tool，但没有输出可执行的正式 Tool 标签，"
+                "因此任务尚未执行，不能作为最终答案。请根据最初的用户任务选择具体 Tool，"
+                "立即使用 `<tool name=\"tool_name\">...</tool>` 格式调用；"
+                "不要只输出“调用”或描述准备调用。"
+            )
         if tool_already_succeeded:
             return (
                 f"`{tool_name}` 已经执行成功。上一轮只是过程性回复，"
