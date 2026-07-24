@@ -31,14 +31,21 @@ class DeepSeekProvider(LLMProvider):
         self.temperature = config.get("temperature", 0.7)
 
     def generate(self, messages: list, **kwargs) -> Generator[str, None, None]:
-        response = self.client.chat.completions.create(
-            model=self.model,
-            messages=messages,
-            max_tokens=self.max_tokens,
-            temperature=self.temperature,
-            stream=True,
-            extra_body={"search_mode": "auto", "enable_search": "true"},  # 开启自动联网搜索
-        )
+        allow_external = kwargs.pop("allow_external", True)
+        request = {
+            "model": self.model,
+            "messages": messages,
+            "max_tokens": self.max_tokens,
+            "temperature": self.temperature,
+            "stream": True,
+            **kwargs,
+        }
+        if allow_external:
+            request["extra_body"] = {
+                "search_mode": "auto",
+                "enable_search": "true",
+            }
+        response = self.client.chat.completions.create(**request)
         for chunk in response:
             delta = chunk.choices[0].delta
             if delta and delta.content:
@@ -60,6 +67,7 @@ class OpenAIProvider(LLMProvider):
         self.temperature = config.get("temperature", 0.7)
 
     def generate(self, messages: list, **kwargs) -> Generator[str, None, None]:
+        kwargs.pop("allow_external", None)
         response = self.client.chat.completions.create(
             model=self.model,
             messages=messages,
@@ -87,6 +95,7 @@ class AnthropicProvider(LLMProvider):
         self.temperature = config.get("temperature", 0.7)
 
     def generate(self, messages: list, **kwargs) -> Generator[str, None, None]:
+        kwargs.pop("allow_external", None)
         system_prompt = ""
         anthropic_messages = []
         
@@ -126,6 +135,7 @@ class OllamaProvider(LLMProvider):
         self.temperature = config.get("temperature", 0.7)
 
     def generate(self, messages: list, **kwargs) -> Generator[str, None, None]:
+        kwargs.pop("allow_external", None)
         response = self.client.chat.completions.create(
             model=self.model,
             messages=messages,

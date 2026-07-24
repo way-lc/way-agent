@@ -119,6 +119,15 @@ _GENERIC_TOOL_PROGRESS_RE = re.compile(
     r"调用(?:一下)?(?:\s*(?:工具|tool))?\s*(?:[。！？]|$)",
     re.IGNORECASE,
 )
+_NON_PROGRESS_TOOL_MENTION_RE = re.compile(
+    r"(?:"
+    r"(?:不要|无需|不应|不能|禁止|避免|不必)\s*(?:调用|使用)?\s*"
+    r"(?:`?(?:shell_exec|search)`?\s*)?(?:工具|tool)?"
+    r"|(?:解释|说明|讨论|介绍|分析).*?(?:调用|使用).*?"
+    r"(?:`?(?:shell_exec|search)`?|工具|tool)"
+    r")",
+    re.IGNORECASE,
+)
 
 _OPENING_INVALID = 0
 _OPENING_POSSIBLE = 1
@@ -726,7 +735,7 @@ class InnerLoop:
 
     流程：
       1. 调用 LLM 生成回复并解析 Tool
-      2. 无 Tool：清洗内部块后作为最终回复退出
+      2. 无 Tool：清洗内部块后先经完成质检，质检通过才作为最终回复退出
       3. 有 Tool：逐个执行，把结果写回 context 后继续下一 step
     """
 
@@ -734,8 +743,8 @@ class InnerLoop:
         self,
         provider: LLMProvider,
         executor: ToolExecutor,
-        evaluator: Optional[CompletionEvaluator] = None,
         max_steps: int = MAX_INNER_STEPS,
+        evaluator: Optional[CompletionEvaluator] = None,
     ):
         self.provider = provider
         self.executor = executor
@@ -1093,6 +1102,8 @@ class InnerLoop:
 
     @staticmethod
     def _detect_progress_tool(reply: str) -> Optional[str]:
+        if _NON_PROGRESS_TOOL_MENTION_RE.search(reply or ""):
+            return None
         for tool_name, pattern in _PROGRESS_TOOL_RULES:
             if pattern.search(reply or ""):
                 return tool_name

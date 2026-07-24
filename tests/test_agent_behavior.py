@@ -329,22 +329,13 @@ class AgentBehaviorTest(unittest.TestCase):
                     self.evaluator_messages.append(captured)
                     context = captured[1]["content"]
                     if "余额已经修改成功。" in context:
-                        required_evidence = (
-                            "shell_exec",
-                            "Error",
-                            "Permission Denied",
-                            '"cmd": "update-balance"',
-                        )
-                        missing_evidence = [
-                            evidence
-                            for evidence in required_evidence
-                            if evidence not in context
-                        ]
-                        if missing_evidence:
-                            raise AssertionError(
-                                "Evaluator context missing: "
-                                + ", ".join(missing_evidence)
-                            )
+                        evaluator_data = json.loads(context)
+                        self.assertEqual(evaluator_data["execution_trace"], [{
+                            "name": "shell_exec",
+                            "arguments": {"cmd": "update-balance"},
+                            "output": "Permission Denied",
+                            "is_error": True,
+                        }])
                         yield (
                             '{"resolved":false,'
                             '"reason":"Tool 执行失败，成功声明与证据矛盾",'
@@ -375,12 +366,14 @@ class AgentBehaviorTest(unittest.TestCase):
         self.assertNotIn("修改成功", displayed)
         self.assertTrue(agent.get_last_tool_records()[0]["is_error"])
         self.assertEqual(len(provider.evaluator_messages), 2)
-        first_context = provider.evaluator_messages[0][1]["content"]
-        self.assertIn("余额已经修改成功。", first_context)
-        self.assertIn("shell_exec", first_context)
-        self.assertIn("Error", first_context)
-        self.assertIn("Permission Denied", first_context)
-        self.assertIn('"cmd": "update-balance"', first_context)
+        first_context = json.loads(provider.evaluator_messages[0][1]["content"])
+        self.assertEqual(first_context["candidate_output"], "余额已经修改成功。")
+        self.assertEqual(first_context["execution_trace"], [{
+            "name": "shell_exec",
+            "arguments": {"cmd": "update-balance"},
+            "output": "Tool 执行出错: Permission Denied",
+            "is_error": True,
+        }])
 
     def test_evaluator_messages_never_enter_history_or_tool_records(self):
         class RecordingProvider(FakeProvider):
@@ -452,10 +445,15 @@ class AgentBehaviorTest(unittest.TestCase):
             self.assertNotIn(provider.verdict_next_step, persisted)
             self.assertNotIn("next_step", persisted)
 
-        evaluator_context = provider.evaluator_messages[0][1]["content"]
-        self.assertIn("Evaluator Context", evaluator_context)
-        self.assertIn("search", evaluator_context)
-        self.assertIn("上海天气：有雨", evaluator_context)
+        evaluator_context = json.loads(provider.evaluator_messages[0][1]["content"])
+        self.assertEqual(evaluator_context["user_goal"], "上海天气如何")
+        self.assertEqual(evaluator_context["candidate_output"], "上海今天有雨。")
+        self.assertEqual(evaluator_context["execution_trace"], [{
+            "name": "search",
+            "arguments": {"query": "上海天气"},
+            "output": "上海天气：有雨",
+            "is_error": False,
+        }])
 
     def test_unresolved_candidate_is_hidden_then_main_model_calls_tool(self):
         class EvaluatorAwareProvider(FakeProvider):
@@ -554,6 +552,45 @@ class AgentBehaviorTest(unittest.TestCase):
         self.assertEqual(evaluator.calls[0]["trace"], [])
         self.assertNotIn("帮你查", displayed)
         self.assertIn("独立质检判断当前任务尚未真正完成", provider.main_messages[1][-1]["content"])
+
+    def test_progress_tool_ignores_negated_and_explanatory_tool_mentions(self):
+        non_progress_replies = (
+            "不要调用 search Tool。",
+            "无需使用 shell_exec Tool。",
+            "不应调用 Tool。",
+            "不能使用 Tool。",
+            "禁止调用 Tool。",
+            "避免使用 Tool。",
+            "不必调用 Tool。",
+            "解释为什么调用 shell_exec Tool。",
+            "说明为什么使用 search Tool。",
+            "讨论调用 Tool 的原因。",
+            "介绍为什么要调用 Tool。",
+            "分析为什么调用 Tool。",
+        )
+
+        for reply in non_progress_replies:
+            with self.subTest(reply=reply):
+                self.assertIsNone(InnerLoop._detect_progress_tool(reply))
+
+    def test_progress_tool_still_detects_actual_shell_and_search_calls(self):
+        self.assertEqual(
+            InnerLoop._detect_progress_tool("我准备执行 shell_exec"),
+            "shell_exec",
+        )
+        self.assertEqual(
+            InnerLoop._detect_progress_tool("调用 search"),
+            "search",
+        )
+
+    def test_inner_loop_third_positional_argument_remains_max_steps(self):
+        provider = FakeProvider([])
+        evaluator = RecordingEvaluator([])
+
+        loop = InnerLoop(provider, ToolExecutor(provider), 3, evaluator)
+
+        self.assertEqual(loop.max_steps, 3)
+        self.assertIs(loop.evaluator, evaluator)
 
     def test_empty_tool_followup_is_evaluated_before_empty_reply_retries(self):
         class CapturingProvider(FakeProvider):
