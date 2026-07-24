@@ -818,6 +818,28 @@ class InnerLoop:
             last_reply_without_tools = reply_without_tools
 
             if not tools:
+                if on_step_event:
+                    on_step_event(f"Step {step}/{self.max_steps} — 正在评估任务是否完成…")
+                verdict = self.evaluator.evaluate(user_goal, tool_trace, reply_without_tools)
+                step_logs.append(
+                    f"[Step {step}] Evaluator resolved={verdict.resolved} "
+                    f"reason={verdict.reason[:160]}"
+                )
+                if not verdict.resolved:
+                    if on_step_event:
+                        on_step_event(f"Step {step}/{self.max_steps} — 任务未完成，继续推理…")
+                    context_messages.extend([
+                        {
+                            "role": "assistant",
+                            "content": reply_without_tools or "(empty response)",
+                        },
+                        {
+                            "role": "user",
+                            "content": self._build_evaluator_feedback(verdict),
+                        },
+                    ])
+                    continue
+
                 if awaiting_skill_execution:
                     can_retry_skill_execution = (
                         skill_execution_retries < MAX_SKILL_EXECUTION_RETRIES
@@ -916,27 +938,6 @@ class InnerLoop:
                     context_messages.extend([
                         {"role": "assistant", "content": "(empty response)"},
                         {"role": "user", "content": self._build_empty_reply_feedback()},
-                    ])
-                    continue
-                if on_step_event:
-                    on_step_event(f"Step {step}/{self.max_steps} — 正在评估任务是否完成…")
-                verdict = self.evaluator.evaluate(user_goal, tool_trace, reply_without_tools)
-                step_logs.append(
-                    f"[Step {step}] Evaluator resolved={verdict.resolved} "
-                    f"reason={verdict.reason[:160]}"
-                )
-                if not verdict.resolved:
-                    if on_step_event:
-                        on_step_event(f"Step {step}/{self.max_steps} — 任务未完成，继续推理…")
-                    context_messages.extend([
-                        {
-                            "role": "assistant",
-                            "content": reply_without_tools or "(empty response)",
-                        },
-                        {
-                            "role": "user",
-                            "content": self._build_evaluator_feedback(verdict),
-                        },
                     ])
                     continue
                 step_logs.append(f"[Step {step}] 无 Tool，InnerLoop 退出")

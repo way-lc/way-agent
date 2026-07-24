@@ -15,7 +15,7 @@ from agent import (
     StreamDisplayFilter,
     extract_tools,
 )
-from completion_evaluator import EVALUATOR_SYSTEM_PROMPT
+from completion_evaluator import EVALUATOR_SYSTEM_PROMPT, EvaluationVerdict
 from llm_provider import LLMProvider
 
 
@@ -65,6 +65,20 @@ class FakeProvider(LLMProvider):
 
     def get_name(self):
         return "fake"
+
+
+class RecordingEvaluator:
+    def __init__(self, verdicts):
+        self.verdicts = list(verdicts)
+        self.calls = []
+
+    def evaluate(self, user_goal, trace, candidate):
+        self.calls.append({
+            "user_goal": user_goal,
+            "trace": list(trace),
+            "candidate": candidate,
+        })
+        return self.verdicts.pop(0)
 
 
 class AgentBehaviorTest(unittest.TestCase):
@@ -328,6 +342,105 @@ class AgentBehaviorTest(unittest.TestCase):
         self.assertEqual(final, displayed)
         self.assertEqual([item["name"] for item in agent.get_last_tool_records()], ["search"])
 
+    def test_skill_success_candidate_is_evaluated_before_skill_gate_retries(self):
+        class CapturingProvider(FakeProvider):
+            def __init__(self):
+                super().__init__([
+                    ['<tool name="skill_load">{"skill":"file_server"}</tool>'],
+                    ["文件服务已启动，PID：11111。"],
+                    ['<tool name="shell_exec">{"cmd":"echo started"}</tool>'],
+                    ["文件服务已实际启动，PID：22222。"],
+                    ["恢复后的回复。"],
+                ])
+                self.main_messages = []
+
+            def generate(self, messages, **kwargs):
+                self.main_messages.append([dict(message) for message in messages])
+                return super().generate(messages, **kwargs)
+
+        evaluator = RecordingEvaluator([
+            EvaluationVerdict(False, "没有实际执行服务", "调用 shell_exec"),
+            EvaluationVerdict(True, "服务已执行", ""),
+        ])
+        provider = CapturingProvider()
+        agent = Agent(provider, completion_evaluator=evaluator)
+        agent._executor.shell_exec_func = lambda **kwargs: "PID=22222"
+
+        displayed = "".join(agent.stream_chat("启动文件服务"))
+
+        self.assertEqual(displayed, "文件服务已实际启动，PID：22222。")
+        self.assertEqual(evaluator.calls[0]["candidate"], "文件服务已启动，PID：11111。")
+        self.assertEqual(
+            [entry.name for entry in evaluator.calls[0]["trace"]],
+            ["skill_load"],
+        )
+        self.assertNotIn("11111", displayed)
+        self.assertIn("独立质检判断当前任务尚未真正完成", provider.main_messages[2][-1]["content"])
+
+    def test_progress_candidate_is_evaluated_before_progress_gate_retries(self):
+        class CapturingProvider(FakeProvider):
+            def __init__(self):
+                super().__init__([
+                    ["帮你查一下。"],
+                    ['<tool name="search">{"query":"上海天气"}</tool>'],
+                    ["上海有雨，最高30°C。"],
+                    ["恢复后的回复。"],
+                ])
+                self.main_messages = []
+
+            def generate(self, messages, **kwargs):
+                self.main_messages.append([dict(message) for message in messages])
+                return super().generate(messages, **kwargs)
+
+        evaluator = RecordingEvaluator([
+            EvaluationVerdict(False, "没有天气证据", "调用 search"),
+            EvaluationVerdict(True, "已根据搜索结果回答", ""),
+        ])
+        provider = CapturingProvider()
+        agent = Agent(provider, completion_evaluator=evaluator)
+        agent._executor.search_func = lambda query, max_results=5: "上海有雨，最高30°C"
+
+        displayed = "".join(agent.stream_chat("上海天气如何"))
+
+        self.assertEqual(displayed, "上海有雨，最高30°C。")
+        self.assertEqual(evaluator.calls[0]["candidate"], "帮你查一下。")
+        self.assertEqual(evaluator.calls[0]["trace"], [])
+        self.assertNotIn("帮你查", displayed)
+        self.assertIn("独立质检判断当前任务尚未真正完成", provider.main_messages[1][-1]["content"])
+
+    def test_empty_tool_followup_is_evaluated_before_empty_reply_retries(self):
+        class CapturingProvider(FakeProvider):
+            def __init__(self):
+                super().__init__([
+                    ['<tool name="search">{"query":"上海天气"}</tool>'],
+                    [],
+                    ["上海有雨，最高30°C。"],
+                    ["恢复后的回复。"],
+                ])
+                self.main_messages = []
+
+            def generate(self, messages, **kwargs):
+                self.main_messages.append([dict(message) for message in messages])
+                return super().generate(messages, **kwargs)
+
+        evaluator = RecordingEvaluator([
+            EvaluationVerdict(False, "空回复没有完成任务", "根据搜索结果回答"),
+            EvaluationVerdict(True, "已根据搜索结果回答", ""),
+        ])
+        provider = CapturingProvider()
+        agent = Agent(provider, completion_evaluator=evaluator)
+        agent._executor.search_func = lambda query, max_results=5: "上海有雨，最高30°C"
+
+        displayed = "".join(agent.stream_chat("上海天气如何"))
+
+        self.assertEqual(displayed, "上海有雨，最高30°C。")
+        self.assertEqual(evaluator.calls[0]["candidate"], "")
+        self.assertEqual(
+            [entry.name for entry in evaluator.calls[0]["trace"]],
+            ["search"],
+        )
+        self.assertIn("独立质检判断当前任务尚未真正完成", provider.main_messages[2][-1]["content"])
+
     def test_commit_returns_clean_reply_without_think_blocks(self):
         agent = Agent(FakeProvider([["hello ", "<think>secret</think>", " world"]]))
 
@@ -475,7 +588,10 @@ class AgentBehaviorTest(unittest.TestCase):
         )
         self.assertEqual(provider.calls, 3)
         self.assertIn("status=ERROR", provider.seen_messages[1][-1]["content"])
-        self.assertIn("上一轮没有生成可见回复", provider.seen_messages[2][-1]["content"])
+        self.assertTrue(any(
+            "上一轮没有生成可见回复" in messages[-1]["content"]
+            for messages in provider.seen_messages
+        ))
         self.assertTrue(agent.get_history()[-1]["tools"][0]["is_error"])
 
     def test_query_progress_reply_must_call_search_before_finishing(self):
@@ -852,7 +968,10 @@ class AgentBehaviorTest(unittest.TestCase):
         self.assertNotIn("25016", displayed)
         self.assertEqual(len(executed), 1)
         self.assertIn("file_server.py", executed[0]["cmd"])
-        self.assertIn("尚未执行任务", provider.seen_messages[2][-1]["content"])
+        self.assertTrue(any(
+            "尚未执行任务" in messages[-1]["content"]
+            for messages in provider.seen_messages
+        ))
         self.assertEqual(
             [record["name"] for record in agent.get_history()[-1]["tools"]],
             ["skill_load", "shell_exec"],
@@ -908,7 +1027,10 @@ class AgentBehaviorTest(unittest.TestCase):
             [record["name"] for record in agent.get_last_tool_records()],
             ["skill_load", "shell_exec"],
         )
-        self.assertIn("尚未执行", provider.seen_messages[1][-1]["content"])
+        self.assertTrue(any(
+            "尚未执行" in messages[-1]["content"]
+            for messages in provider.seen_messages
+        ))
 
     def test_skill_retry_request_inherits_required_execution_from_recent_user_turn(self):
         provider = FakeProvider([
